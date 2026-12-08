@@ -1,0 +1,443 @@
+"use strict";
+const {test} = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const source = fs.readFileSync(path.join(__dirname,"../web/knowledge.js"),"utf8");
+const commonSource = fs.readFileSync(path.join(__dirname,"../web/common.js"),"utf8");
+
+class FormDataStub {
+  constructor(form) { this.fields = form.fields || {}; }
+  get(name) { return this.fields[name] ?? null; }
+  has(name) { return Object.hasOwn(this.fields,name); }
+}
+const form = (id,fields={},dataset={}) => ({id,fields,dataset});
+function start(override) {
+  const window = {}, calls = [], editors = [], notices = [];
+  let refreshes = 0, closes = 0;
+  class Reader {
+    readAsDataURL(file) { this.result = "data:application/octet-stream;base64," + file.base64; this.onload(); }
+  }
+  // Same context for both scripts: the shared TECommon binding is lexical, as in the browser.
+  const sandbox = vm.createContext({window,URL,URLSearchParams,FormData:FormDataStub,FileReader:Reader,Date,AbortController});
+  vm.runInContext(commonSource,sandbox);
+  vm.runInContext(source,sandbox);
+  const knowledge = window.TEKnowledge;
+  const ctx = {api:async (url,method="GET",body,signal) => {
+    calls.push({url,method,body,signal});
+    const result = override?.(url,method,body,signal);
+    if (result !== undefined) return result;
+    return url === "/api/knowledge/dashboard" ? {counts:{total:0},entry_types:{reported:0,reconstructed:0,statistical:0,pattern:0},entry_type_labels:{reported:"来源报告的实例",reconstructed:"教学重构",statistical:"研究统计结论",pattern:"语言错误模式"},status_labels:{pending:"待复核",reviewed:"知识已复核",deprecated:"已停用"},rule_status_labels:{draft:"草案",active:"已启用",retired:"已停用"},coverage:[],taxonomy:[],settings:{enabled:false,interval_minutes:60,pair_target:100,next_run:null},cycles:[],imports:[],unmapped:0,source_health:[]} : {items:[],total:0};
+  },refresh:async () => { refreshes++; },openEditor:(title,html) => { editors.push({title,html}); return true; },closeEditor:() => { closes++; },notice:message => notices.push(message)};
+  return {knowledge,ctx,calls,editors,notices,get refreshes(){return refreshes;},get closes(){return closes;}};
+}
+
+test("view reads do not start collection, activate rules, or write settings",async () => {
+  const app = start();
+  const signal = {test:true};
+  const html = await app.knowledge.renderView(app.ctx.api,signal);
+  assert.equal(app.calls.length,2);
+  assert.ok(app.calls.every(call => call.method === "GET" && call.signal === signal));
+  assert.match(html,/重建示例不代表模型实际输出/);
+  assert.match(html,/data-knowledge-tab="overview"/);
+  assert.match(html,/data-knowledge-tab="taxonomy"/);
+  assert.doesNotMatch(html,/来源访问与自动退避|本地定时整理未开启/);
+  assert.match(html,/导入研究工作簿/);
+});
+
+test("knowledge content and source links remain inert",() => {
+  const app = start();
+  const html = app.knowledge.itemDetail({id:'"><img src=x onerror=1>',version:1,entry_type:"reconstructed",status:"pending",source_text:"<script>alert(1)</script>",explanation:"&<img>",sources:[{source_url:"javascript:alert(1)",source_title:"<iframe>",file:"<script>"},{source_url:"https://user:secret@example.com/",source_title:"credentials"},{source_url:"https://example.com/source",source_title:"safe"}]});
+  assert.doesNotMatch(html,/<script>|<img|<iframe|href="javascript:|href="https:\/\/user:secret/);
+  assert.match(html,/&lt;script&gt;/);
+  assert.match(html,/href="https:\/\/example.com\/source"/);
+  assert.match(html,/教学重构，不代表某模型实际出错/);
+});
+
+test("item provenance, original classification and dual review remain visible",() => {
+  const app = start();
+  const html = app.knowledge.itemDetail({id:"a",version:3,entry_type:"pattern",status:"pending",error_l1:"术语",error_l2:"近形缩写",unmapped:true,require_second_review:true,sources:[{file:"study.xlsx",sheet:"Patterns",row:17,external_id:"PAT-2",citation_kind:"research-note",model_reported:"未披露",entry_type:"pattern"}],reviews:[{reviewer:"甲",review_note:"首审依据"}]});
+  for (const text of ["这是语言错误模式","两位不同复核人","术语 / 近形缩写","原分类尚未映射","study.xlsx","Patterns","PAT-2","行 17","首审依据"]) assert.ok(html.includes(text));
+});
+
+test("only applied filters determine export scope and pagination is excluded",async () => {
+  const app = start();
+  await app.knowledge.handleSubmit(form("knowledge-filters",{q:"A & B",entry_type:"pattern",status:"pending",pair:"en>zh",domain:"医疗",taxonomy_code:"SEM-01"}),app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgePage:"1"}},app.ctx);
+  const url = app.knowledge.exportUrl("csv");
+  const params = new URL(url,"http://localhost").searchParams;
+  assert.equal(params.get("q"),"A & B");
+  assert.equal(params.get("pair"),"en>zh");
+  assert.equal(params.get("domain"),"医疗");
+  assert.equal(params.has("page"),false);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"reset"}},app.ctx);
+  assert.equal(app.knowledge.exportUrl("jsonl"),"/api/knowledge/export.jsonl?");
+  assert.throws(() => app.knowledge.exportUrl("training"),/导出格式无效/);
+});
+
+test("review requires signature and explanation, and unsupported rules cannot activate",async () => {
+  const app = start();
+  await assert.rejects(app.knowledge.handleSubmit(form("knowledge-review",{status:"reviewed",reviewer:"甲",review_note:""},{id:"a",version:"1"}),app.ctx),/复核人和复核说明/);
+  await assert.rejects(app.knowledge.handleSubmit(form("knowledge-rule-review",{status:"active",reviewer:"甲",review_note:"已查证"},{id:"r",version:"1",reviewed:"0"}),app.ctx),/没有已复核支持记录/);
+  assert.equal(app.calls.length,0);
+  const html = app.knowledge.ruleDetail({id:"r",version:1,status:"draft",support_reviewed:0});
+  assert.match(html,/<option value="active" disabled>/);
+});
+
+test("review version conflict retains the open form and does not advance",async () => {
+  const app = start(() => Promise.reject(new Error("版本冲突")));
+  await assert.rejects(app.knowledge.handleSubmit(form("knowledge-review",{status:"reviewed",reviewer:"甲",review_note:"核对原资料"},{id:"a/b",version:"4"}),app.ctx),/版本冲突/);
+  assert.equal(app.calls[0].url,"/api/knowledge/items/a%2Fb");
+  assert.equal(app.calls[0].body.version,4);
+  assert.equal(app.closes,0);
+  assert.equal(app.refreshes,0);
+});
+
+test("first high risk review remains pending and explains the second reviewer",async () => {
+  const app = start(() => ({id:"a",status:"pending",require_second_review:true}));
+  await app.knowledge.handleSubmit(form("knowledge-review",{status:"reviewed",reviewer:"甲",review_note:"首审"},{id:"a",version:"1"}),app.ctx);
+  assert.equal(app.closes,1);
+  assert.equal(app.refreshes,1);
+  assert.match(app.notices[0],/首审已记录.*另一位复核人/);
+});
+
+test("explicitly returning a high risk item to pending does not claim a first approval",async () => {
+  const app = start(() => ({id:"a",status:"pending",require_second_review:true}));
+  await app.knowledge.handleSubmit(form("knowledge-review",{status:"pending",reviewer:"甲",review_note:"证据不足，退回待复核"},{id:"a",version:"3"}),app.ctx);
+  assert.equal(app.calls[0].body.status,"pending");
+  assert.equal(app.closes,1);
+  assert.equal(app.refreshes,1);
+  assert.equal(app.notices[0],"复核已保存，历史记录已保留。");
+  assert.doesNotMatch(app.notices[0],/首审|另一位复核人/);
+});
+
+test("coverage plan choice creates a disabled manual plan without executing it",async () => {
+  const app = start(() => ({plan:{name:"en>zh 覆盖补充",enabled:false}}));
+  await app.knowledge.handleClick({dataset:{knowledgePair:"en>zh"}},app.ctx);
+  assert.equal(app.calls.length,0);
+  assert.match(app.editors[0].html,/不会立即联网/);
+  await app.knowledge.handleSubmit(form("knowledge-gap-plan",{pair:"en>zh",use_llm:"false"}),app.ctx);
+  assert.equal(app.calls.length,1);
+  assert.equal(app.calls[0].url,"/api/knowledge/coverage-plan");
+  assert.equal(app.calls[0].body.use_llm,false);
+  assert.match(app.notices[0],/检查来源、预算和范围后运行/);
+});
+
+test("import previews file bytes before any commit and failed commit is retryable",async () => {
+  let fail = true;
+  const app = start((url,method,body) => {
+    if (url.endsWith("/preview")) return {preview_id:"p",summary:{file:"research.xlsx",rows:12,valid:12,invalid:0,duplicates:3,unmapped:1,entry_types:{reported:2,reconstructed:7,statistical:2,pattern:1},pairs:{"en>zh":12},sheets:["案例库"],ignored_sheets:["说明"]},errors:[],samples:[]};
+    if (url.endsWith("/commit")) return fail ? Promise.reject(new Error("写入失败")) : {inserted:12,merged:3};
+  });
+  const upload = form("knowledge-import");
+  upload.querySelector = () => ({files:[{name:"research.xlsx",size:50,base64:"UEs="}]});
+  await app.knowledge.handleSubmit(upload,app.ctx);
+  assert.equal(app.calls.length,1);
+  assert.equal(app.calls[0].url,"/api/knowledge/import/preview");
+  assert.equal(app.calls[0].body.filename,"research.xlsx");
+  assert.equal(app.calls[0].body.content_base64,"UEs=");
+  assert.match(app.editors[0].html,/确认导入/);
+  assert.match(app.editors[0].html,/有效条目 12/);
+  assert.match(app.editors[0].html,/教学重构 7/);
+  assert.match(app.editors[0].html,/预计重复合并 3/);
+  await assert.rejects(app.knowledge.handleClick({dataset:{knowledgeAction:"commit-import",previewId:"p"}},app.ctx),/写入失败/);
+  assert.equal(app.closes,1);
+  fail = false;
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"commit-import",previewId:"p"}},app.ctx);
+  assert.equal(app.closes,2);
+  assert.match(app.notices[0],/新增 12 条，合并 3 条/);
+  await assert.rejects(app.knowledge.handleClick({dataset:{knowledgeAction:"commit-import",previewId:"p"}},app.ctx),/预览已失效/);
+});
+
+test("invalid files and out of range settings are rejected before backend writes",async () => {
+  const app = start();
+  const upload = form("knowledge-import");
+  upload.querySelector = () => ({files:[{name:"research.exe",size:50}]});
+  await assert.rejects(app.knowledge.handleSubmit(upload,app.ctx),/请选择 .xlsx/);
+  upload.querySelector = () => ({files:[{name:"research.xlsx",size:21 * 1024 * 1024}]});
+  await assert.rejects(app.knowledge.handleSubmit(upload,app.ctx),/最多 20 MB/);
+  await assert.rejects(app.knowledge.handleSubmit(form("knowledge-settings",{interval_minutes:"1",pair_target:"100"}),app.ctx),/允许范围/);
+  assert.equal(app.calls.length,0);
+});
+
+test("unrelated app actions and forms are left to the existing controller",async () => {
+  const app = start();
+  assert.equal(await app.knowledge.handleClick({dataset:{action:"new-plan"}},app.ctx),false);
+  assert.equal(await app.knowledge.handleSubmit(form("case-form"),app.ctx),false);
+  assert.equal(app.calls.length,0);
+});
+
+test("the live dashboard contract uses labels separately from entry counts",() => {
+  const app = start();
+  // Field names and enum values mirror Knowledge.dashboard(), not the old case contract.
+  const dashboard = {counts:{total:2200,pending:2200,reviewed:0,deprecated:0,rules:410,active_rules:0},entry_types:{reported:37,reconstructed:912,statistical:51,pattern:1200},entry_type_labels:{reported:"来源报告的实例",reconstructed:"教学重构",statistical:"研究统计结论",pattern:"语言错误模式"},status_labels:{pending:"待复核",reviewed:"知识已复核",deprecated:"已停用"},rule_status_labels:{draft:"草案",active:"已启用",retired:"已停用"},coverage:[{pair:"en>zh",total:1300,reviewed:0,target:100,deficit:100,pattern_families:400}],settings:{enabled:false,interval_minutes:60,pair_target:100,next_run:null},taxonomy:[{code:"accuracy.mistranslation",dimension:"准确性",label:"误译",definition:"译文命题内容与原文不符。",check:"核对命题",limitations:"需语境"}],cycles:[],imports:[],rules:[],unmapped:0,source_health:[]};
+  const html = app.knowledge.render({dashboard,items:{items:[{id:"example",entry_type:"reconstructed",status:"pending",pair:"en>zh",taxonomy_code:"accuracy.mistranslation",source_text:"study phrase",translated_text:"wrong phrase"}],total:1,page:1,page_size:30}});
+  assert.match(html,/<option value="reported">来源报告的实例<\/option>/);
+  assert.match(html,/<option value="reconstructed">教学重构<\/option>/);
+  assert.match(html,/<option value="statistical">研究统计结论<\/option>/);
+  assert.doesNotMatch(html,/<option value="reported">37<\/option>|value="reported_case"|value="reconstructed_example"/);
+  assert.match(html,/accuracy.mistranslation · 误译/);
+});
+
+test("statistical records are explicitly distinct from actual sentence-pair evidence",() => {
+  const app = start();
+  const html = app.knowledge.itemDetail({id:"s",version:1,entry_type:"statistical",status:"pending",source_text:"研究统计占位",translated_text:"—"});
+  assert.match(html,/研究统计结论，不是可核验的实际句对/);
+  assert.match(html,/占位示例不能充当模型输出或错误事件/);
+});
+
+test("conflicting sources expose each original variant without claiming a shared nature",() => {
+  const app = start();
+  const html = app.knowledge.itemDetail({id:"a",version:2,entry_type:"reconstructed",status:"pending",conflicting_sources:true,source_text:"same",translated_text:"first wrong",sources:[{entry_type:"reconstructed",file:"first.xlsx",sheet:"案例库",row:2,source_text:"same",translated_text:"first wrong",corrected_text:"first reference",explanation:"teaching construction",error_l1:"准确性",error_l2:"误译"},{entry_type:"reported",file:"second.xlsx",sheet:"收集",row:9,source_text:"same",translated_text:"second wrong",corrected_text:"second reference",explanation:"reported alternative",error_l1:"准确性",error_l2:"幻觉"}]});
+  for (const text of ["合并来源存在差异","主记录保留首份来源","不代表所有来源均认可","教学重构","来源报告的实例","first wrong","second wrong","first reference","second reference","teaching construction","reported alternative"]) assert.ok(html.includes(text),text);
+  assert.match(html,/<details open><summary>此来源的原始句对与说明/);
+});
+
+test("a synced case opens its source case instead of offering an unsupported knowledge review",() => {
+  const app = start();
+  const html = app.knowledge.itemDetail({id:"k",version:1,entry_type:"reported",status:"reviewed",source_case_id:"original-case"});
+  assert.match(html,/data-case="original-case"/);
+  assert.match(html,/复核状态跟随原案例/);
+  assert.doesNotMatch(html,/id="knowledge-review"/);
+});
+
+test("source health and local iteration history show persistent backoff evidence",async () => {
+  const app = start();
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"overview"}},app.ctx);
+  const html = app.knowledge.render({dashboard:{counts:{},entry_type_labels:{},coverage:[],settings:{enabled:true,interval_minutes:60,pair_target:100},taxonomy:[],source_health:[{host:"example.com",successes:2,failures:5,consecutive_failures:3,last_error:"来源限流 <429>",next_attempt:"2026-09-30T14:00:00+00:00"}],cycles:[{created:"2026-09-30T13:00:00+00:00",automatic:true,total:99,rules:12,changed_rules:2,unmapped:4}]},items:{items:[],total:0}});
+  for (const text of ["来源访问与自动退避","example.com","2 / 5","来源限流 &lt;429&gt;","可再尝试时间","跨任务来源退避","最近整理记录","定时整理"]) assert.ok(html.includes(text),text);
+});
+
+test("manual taxonomy and prevention edits travel with the review version",async () => {
+  const app = start(() => ({id:"k",status:"reviewed"}));
+  await app.knowledge.handleSubmit(form("knowledge-review",{status:"reviewed",reviewer:"甲",review_note:"原标签已核对",taxonomy_code:"accuracy.negation",prevention:"逐项检查否定范围。"},{id:"k",version:"6"}),app.ctx);
+  assert.equal(app.calls[0].body.version,6);
+  assert.equal(app.calls[0].body.taxonomy_code,"accuracy.negation");
+  assert.equal(app.calls[0].body.prevention,"逐项检查否定范围。");
+});
+
+test("reference source plans retain separate model choices and never start a run",async () => {
+  const app = start(() => ({id:"p",name:"参考来源 · API",enabled:false}));
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"source-plan-llm"}},app.ctx);
+  assert.equal(app.calls.length,1);
+  assert.equal(app.calls[0].url,"/api/knowledge/source-plan");
+  assert.equal(app.calls[0].body.use_llm,true);
+  assert.match(app.notices[0],/参考来源 · API/);
+});
+
+test("source notes show their title and open the full article without inventing a sentence pair",() => {
+  const app = start();
+  const note = {id:"n",version:1,entry_type:"source_note",status:"pending",source_text:"",translated_text:"",source_title:"Historic translation problems",source_article_id:"article-7",explanation:"The source article discusses several historical translation problems."};
+  const list = app.knowledge.render({dashboard:{counts:{total:1},entry_types:{source_note:1},entry_type_labels:{source_note:"正文研究线索"},coverage:[],settings:{},taxonomy:[]},items:{items:[note],total:1,page_size:30}});
+  assert.match(list,/Historic translation problems/);
+  assert.match(list,/正文研究线索/);
+  const detail = app.knowledge.itemDetail(note);
+  assert.match(detail,/尚未提取完整原文与错译句对/);
+  assert.match(detail,/正文摘录不构成已确认案例/);
+  assert.match(detail,/分类或复核不会将其变成实际实例/);
+  assert.match(detail,/data-article="article-7"/);
+  assert.match(detail,/查看缓存全文与人工补录/);
+  assert.match(detail,/正文摘录（尚未提取完整句对）/);
+});
+
+test("the default knowledge list is not displaced by the full coverage and organization tables",() => {
+  const app = start();
+  const dashboard = {counts:{total:8284,pending:8284,rules:1686},entry_types:{pattern:6000,reconstructed:1800,reported:384,statistical:100},entry_type_labels:{reported:"来源报告的实例",reconstructed:"教学重构",statistical:"研究统计结论",pattern:"语言错误模式"},coverage:Array.from({length:80},(_,i) => ({pair:`pair-${i}`,total:100,reviewed:0,target:100,deficit:100,pattern_families:50})),settings:{enabled:false,interval_minutes:60,pair_target:100},taxonomy:[],source_health:[],cycles:[]};
+  const html = app.knowledge.render({dashboard,items:{items:[{id:"item",entry_type:"pattern",status:"pending",source_text:"visible first row",translated_text:"wrong phrase"}],total:8284,page_size:30}});
+  assert.match(html,/visible first row/);
+  assert.doesNotMatch(html,/data-knowledge-pair=|来源访问与自动退避|最近整理记录/);
+  for (const tab of ["items","rules","overview","taxonomy"]) assert.match(html,new RegExp(`data-knowledge-tab="${tab}"`));
+});
+
+test("overview and taxonomy read only the dashboard endpoint",async () => {
+  for (const tab of ["overview","taxonomy"]) {
+    const app = start();
+    await app.knowledge.handleClick({dataset:{knowledgeTab:tab}},app.ctx);
+    await app.knowledge.renderView(app.ctx.api);
+    assert.equal(app.calls.length,1);
+    assert.equal(app.calls[0].url,"/api/knowledge/dashboard");
+  }
+});
+
+test("rule lists render fifty rows per page and reset pagination when filters change",async () => {
+  const rows = Array.from({length:1686},(_,i) => ({id:`rule-${i}`,status:"draft",label:"误译",taxonomy_code:"accuracy.mistranslation",scope:{pair:"en>zh",domain:i < 3 ? "法律" : "通用"},check:"核对命题含义",limitations:"需完整语境",support_total:4,support_reviewed:0,reported_total:1,reconstructed_total:3}));
+  const app = start(url => url === "/api/knowledge/rules" ? {items:rows} : undefined);
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
+  let html = await app.knowledge.renderView(app.ctx.api);
+  assert.equal((html.match(/data-knowledge-rule="/g) || []).length,50);
+  assert.match(html,/data-knowledge-rule="rule-0"/);
+  assert.doesNotMatch(html,/data-knowledge-rule="rule-50"/);
+  assert.match(html,/全部 1686 条/);
+  await app.knowledge.handleClick({dataset:{knowledgeRulePage:"1"}},app.ctx);
+  html = await app.knowledge.renderView(app.ctx.api);
+  assert.match(html,/data-knowledge-rule="rule-50"/);
+  assert.doesNotMatch(html,/data-knowledge-rule="rule-0"/);
+  await app.knowledge.handleSubmit(form("knowledge-rule-filters",{q:"法律",status:"draft",pair:"en>zh",taxonomy_code:"accuracy.mistranslation"}),app.ctx);
+  html = await app.knowledge.renderView(app.ctx.api);
+  assert.equal((html.match(/data-knowledge-rule="/g) || []).length,3);
+  assert.match(html,/第 1 \/ 1 页/);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"reset-rules"}},app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgeRulePage:"33"}},app.ctx);
+  html = await app.knowledge.renderView(app.ctx.api);
+  assert.equal((html.match(/data-knowledge-rule="/g) || []).length,36);
+  assert.match(html,/第 34 \/ 34 页/);
+});
+
+test("the taxonomy view exposes definitions, checks and limitations and filters them locally",async () => {
+  const actualShape = {code:"accuracy.mistranslation",dimension:"准确性",label:"误译",definition:"译文命题内容与原文不符。",check:"对照上下文核对人物、动作、条件和限定范围。",limitations:"需完整上下文；合理释义不能仅凭词面差异判错。"};
+  const app = start();
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"taxonomy"}},app.ctx);
+  const dashboard = {counts:{},taxonomy:[actualShape,{...actualShape,code:"accuracy.omission",label:"遗漏",definition:"原文信息未传达",check:"核对限定条件",limitations:"需确认摘要范围"}],coverage:[],settings:{}};
+  let html = app.knowledge.render({dashboard});
+  for (const text of ["维度","分类 / 代码","定义","检查建议","适用边界",actualShape.code,actualShape.definition,actualShape.check,actualShape.limitations]) assert.ok(html.includes(text),text);
+  await app.knowledge.handleSubmit(form("knowledge-taxonomy-filters",{q:"摘要范围"}),app.ctx);
+  html = app.knowledge.render({dashboard});
+  assert.match(html,/accuracy.omission/);
+  assert.doesNotMatch(html,/accuracy.mistranslation/);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"reset-taxonomy"}},app.ctx);
+  html = app.knowledge.render({dashboard});
+  assert.match(html,/accuracy.mistranslation/);
+});
+
+test("local rule paging and filtering reuse the full rules and dashboard snapshots",async () => {
+  const rows = Array.from({length:2273},(_,i) => ({id:`r${i}`,label:"误译",status:"draft",scope:{pair:"en>zh",domain:"通用"},support_total:1,support_reviewed:0}));
+  const app = start(url => url === "/api/knowledge/rules" ? {items:rows} : undefined);
+  app.ctx.refresh = () => app.knowledge.renderView(app.ctx.api);
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgeRulePage:"1"}},app.ctx);
+  await app.knowledge.handleSubmit(form("knowledge-rule-filters",{q:"误译",status:"draft",pair:"en>zh"}),app.ctx);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,1);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,1);
+  app.knowledge.invalidate();
+  await app.knowledge.renderView(app.ctx.api);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,2);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,2);
+});
+
+test("successful review and organize invalidate cached knowledge and rule counts",async () => {
+  const app = start((url,method) => method === "PUT" ? {status:"reviewed"} : url === "/api/knowledge/organize" ? {status:"completed"} : undefined);
+  app.ctx.refresh = () => app.knowledge.renderView(app.ctx.api);
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
+  await app.knowledge.handleSubmit(form("knowledge-review",{status:"reviewed",reviewer:"甲",review_note:"核对证据"},{id:"a",version:"1"}),app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"organize"}},app.ctx);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,3);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,3);
+});
+
+test("a committed import reloads the knowledge and rules snapshots",async () => {
+  const app = start(url => url.endsWith("/preview") ? {preview_id:"p",summary:{valid:1},errors:[],samples:[]} : url.endsWith("/commit") ? {inserted:1,merged:0} : undefined);
+  app.ctx.refresh = () => app.knowledge.renderView(app.ctx.api);
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
+  const upload = form("knowledge-import");
+  upload.querySelector = () => ({files:[{name:"rows.xlsx",size:50,base64:"UEs="}]});
+  await app.knowledge.handleSubmit(upload,app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"commit-import",previewId:"p"}},app.ctx);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,2);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,2);
+});
+
+test("a failed full-rules read does not cache a partial view or its rejection",async () => {
+  let failed = true;
+  const app = start(url => url === "/api/knowledge/rules" && failed ? Promise.reject(new Error("offline")) : undefined);
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
+  await assert.rejects(app.knowledge.renderView(app.ctx.api),/offline/);
+  failed = false;
+  await app.knowledge.renderView(app.ctx.api);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,2);
+  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,2);
+});
+
+test("aborted reads cannot replace a later dashboard snapshot",async () => {
+  let finishOld, reads = 0;
+  const app = start(url => {
+    if (url !== "/api/knowledge/dashboard") return undefined;
+    if (++reads === 1) return new Promise(resolve => { finishOld = resolve; });
+    return {counts:{total:99},taxonomy:[],coverage:[],settings:{}};
+  });
+  const controller = new AbortController();
+  const old = app.knowledge.renderView(app.ctx.api,controller.signal);
+  const cancelled = assert.rejects(old,error => error.name === "AbortError");
+  controller.abort(); app.knowledge.invalidate();
+  let html = await app.knowledge.renderView(app.ctx.api);
+  finishOld({counts:{total:1},taxonomy:[],coverage:[],settings:{}});
+  await cancelled;
+  html = await app.knowledge.renderView(app.ctx.api);
+  assert.match(html,/<strong>99<\/strong>/);
+  assert.equal(reads,2);
+});
+
+test("a slow old item request cannot replace the newer item or revive after cancellation",async () => {
+  let finishA;
+  const app = start(url => url.endsWith("/A") ? new Promise(resolve => { finishA = resolve; }) : {id:"B",version:1,entry_type:"pattern",status:"pending",source_title:"DETAIL_B"});
+  const pending = app.knowledge.handleClick({dataset:{knowledgeItem:"A"}},app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgeItem:"B"}},app.ctx);
+  assert.equal(app.calls[0].signal.aborted,true);
+  finishA({id:"A",version:1,entry_type:"pattern",status:"pending",source_title:"DETAIL_A"});
+  await pending;
+  assert.equal(app.editors.length,1);
+  assert.match(app.editors[0].html,/DETAIL_B/);
+  const later = app.knowledge.handleClick({dataset:{knowledgeItem:"A"}},app.ctx);
+  app.knowledge.cancelDetails();
+  finishA({id:"A",version:1,entry_type:"pattern",status:"pending",source_title:"DETAIL_A"});
+  await later;
+  assert.equal(app.editors.length,1);
+});
+
+test("item and rule details share cancellation and stale failures stay silent",async () => {
+  let failItem;
+  const app = start(url => url.includes("/items/") ? new Promise((resolve,reject) => { failItem = reject; }) : {id:"rule",version:1,status:"draft",label:"CURRENT_RULE",support_reviewed:0});
+  const old = app.knowledge.handleClick({dataset:{knowledgeItem:"old"}},app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgeRule:"rule"}},app.ctx);
+  failItem(new Error("old connection failed"));
+  await old;
+  assert.equal(app.editors.length,1);
+  assert.match(app.editors[0].html,/CURRENT_RULE/);
+});
+
+test("a local tab change cancels details before a delayed workbench refresh completes",async () => {
+  let finishDetail, finishRefresh;
+  const app = start(url => url.includes("/items/") ? new Promise(resolve => { finishDetail = resolve; }) : undefined);
+  app.ctx.refresh = () => new Promise(resolve => { finishRefresh = resolve; });
+  const pending = app.knowledge.handleClick({dataset:{knowledgeItem:"old"}},app.ctx);
+  const tab = app.knowledge.handleClick({dataset:{knowledgeTab:"taxonomy"}},app.ctx);
+  assert.equal(app.calls[0].signal.aborted,true);
+  finishDetail({id:"old",version:1,status:"pending",entry_type:"pattern"});
+  await pending;
+  assert.equal(app.editors.length,0);
+  finishRefresh(); await tab;
+});
+
+test("reviewing the last filtered item on a page returns to an existing page",async () => {
+  const app = start(url => {
+    if (!url.startsWith("/api/knowledge/items?")) return undefined;
+    const page = Number(new URL(url,"http://localhost").searchParams.get("page"));
+    return {items:page === 3 ? [] : [{id:"last-existing-page",entry_type:"pattern",status:"pending",source_text:"still pending"}],total:60,page,page_size:30};
+  });
+  await app.knowledge.handleClick({dataset:{knowledgePage:"1"}},app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgePage:"1"}},app.ctx);
+  const html = await app.knowledge.renderView(app.ctx.api);
+  assert.match(html,/still pending/);
+  assert.match(html,/第 2 页/);
+  assert.deepEqual(app.calls.filter(call => call.url.startsWith("/api/knowledge/items?")).map(call => new URL(call.url,"http://localhost").searchParams.get("page")),["3","2"]);
+});
+
+test("rule export builds human checklist, csv and jsonl URLs and blocks unapplied rule filter drafts", async () => {
+  const downloads = [];
+  const rows = [{id:"r1",status:"active",label:"误译",taxonomy_code:"accuracy.mistranslation",scope:{pair:"en>zh",domain:"医疗"},check:"核对命题",limitations:"需语境",support_total:2,support_reviewed:2}];
+  const app = start(url => url === "/api/knowledge/rules" ? {items:rows} : undefined);
+  app.ctx.downloadFile = async (url, filename) => { downloads.push({url, filename}); };
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
+  await app.knowledge.handleSubmit(form("knowledge-rule-filters",{q:"医疗",status:"active",pair:"en>zh",taxonomy_code:"accuracy.mistranslation"}),app.ctx);
+  assert.equal(app.knowledge.ruleExportUrl("checklist"), "/api/knowledge/rules/export.checklist?q=%E5%8C%BB%E7%96%97&status=active&pair=en%3Ezh&taxonomy_code=accuracy.mistranslation");
+  await app.knowledge.handleClick({dataset:{knowledgeRuleExport:"checklist"}},app.ctx);
+  assert.equal(downloads[0].filename, "translation-knowledge-checklist.json");
+  assert.match(app.notices.at(-1), /人工核查清单/);
+
+  // Editing rule filter without clicking Filter marks draft dirty and blocks export.
+  assert.equal(app.knowledge.updateFilterDraft(form("knowledge-rule-filters",{q:"未应用修改",status:"active",pair:"en>zh",taxonomy_code:"accuracy.mistranslation"})), true);
+  assert.equal(app.knowledge.hasFilterDraft(), true);
+  await assert.rejects(app.knowledge.handleClick({dataset:{knowledgeRuleExport:"csv"}},app.ctx), /尚未应用/);
+  app.knowledge.clearFilterDraft();
+  assert.equal(app.knowledge.hasFilterDraft(), false);
+});
