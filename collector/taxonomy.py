@@ -10,12 +10,20 @@ from __future__ import annotations
 import unicodedata
 
 
-TAXONOMY_VERSION = "local_mapping_v1"
+TAXONOMY_VERSION = "local_mapping_v2"
 TAXONOMY_SOURCE = "https://www.themqm.org/mqm-pillars/typology/"
 TAXONOMY_NOTE = (
-    "本地映射 v1：按 MQM 七维结构整理参考库标签；本地子类和核查建议须按项目复核。"
-    "不自动判错、调整严重度、计算标准分数或改写译文。"
+    "本地映射 v2：按 MQM 七维结构整理参考库标签，并补充 LLM 翻译常见失败模式子类；"
+    "本地子类、核查建议和推荐干预层级须按项目复核，不自动判错、调整严重度、计算标准分数或改写译文。"
 )
+
+MITIGATION_LAYERS = {
+    "pre_process": "译前保护",
+    "prompt": "Prompt 约束",
+    "post_deterministic": "译后确定性检测",
+    "post_llm_qa": "译后审校提示",
+    "human_checklist": "人工核查清单",
+}
 
 
 def _item(code, dimension, label, definition, check, limitations):
@@ -63,6 +71,18 @@ TAXONOMY = [
     _item("accuracy.negation_logic", "准确性", "否定与逻辑", "否定、条件、量词或因果关系被改变。",
           "逐项核对否定范围、仅限条件、例外、数量约束及因果方向。",
           "需完整上下文和逻辑范围；否定词数量不等于含义是否保留"),
+    _item("accuracy.instruction_leakage", "准确性", "指令泄漏 / 对话腔", "译文夹带模型对话前言、解释说明，或把源文内容当作指令执行。",
+          "检查译文是否包含“以下是翻译”“Sure, here is”等对话腔、额外注释或对源文指令的回答。",
+          "需区分任务要求的译注与模型擅自添加的对话内容"),
+    _item("accuracy.refusal", "准确性", "过度拒答 / 安全拦截", "正常待译内容被模型拒绝翻译、删节或替换为免责声明。",
+          "核对译文是否出现拒绝语句、安全提示或整段跳过，并对照原文确认是否属正常文本。",
+          "需结合原文性质与项目合规要求判断，不自动绕过合规审核"),
+    _item("accuracy.repetition_loop", "准确性", "复读 / 退化循环", "译文出现异常重复词句、段落循环或生成退化。",
+          "检查连续重复片段、异常膨胀句段及译文末尾是否陷入循环。",
+          "需排除原文自身排比、清单或刻意重复表达"),
+    _item("accuracy.over_polishing", "准确性", "过度润色 / 语义漂移", "为追求流畅擅自改写、弱化限定或拔高原文立场。",
+          "逐句对照原文语气强度、限定条件与事实边界，标出擅自美化或改写处。",
+          "需区分经授权的创译/本地化与未经授权的语义偏移"),
     _item("language.grammar", "语言规范", "语法", "目标语语法或结构不符合使用规范。",
           "核对性数格、时态体、搭配、语序及句间衔接，记录具体问题。",
           "需目标地区规范和体裁；口语、方言或文学用法须另行判断"),
@@ -81,6 +101,9 @@ TAXONOMY = [
     _item("language.translationese", "语言规范", "翻译腔", "表达受源语言影响，目标语可接受度不足。",
           "对照目标语同体裁用法核查搭配、语序和冗余，并提出可核对依据。",
           "需体裁及客户偏好；忠实的直译要求可能允许此类表达"),
+    _item("language.script_variant", "语言规范", "语种 / 简繁混杂", "译文中途切换语种、混入第三语种，或简繁体/区域用字混杂。",
+          "核对目标语种与区域变体一致性，定位非授权的源语/第三语种切回与简繁混用片段。",
+          "需排除专名、引文和项目允许保留的原文片段"),
     _item("terminology.mistranslation", "术语", "术语误译", "术语对应不符合领域或项目要求。",
           "对照已批准术语表和领域上下文核对源目标对应及适用义项。",
           "需要术语表或权威领域来源；没有依据时保留待核实"),
@@ -108,6 +131,9 @@ TAXONOMY = [
     _item("style.inconsistent", "风格", "风格不一致", "文档内适用范围的文风不统一。",
           "检查同一角色或文体段落的语气、称谓和句式是否一致。",
           "需界定角色及文体范围；引用和有意变体应保留"),
+    _item("style.context_coherence", "风格", "跨句指代断裂", "多句或对话翻译中代词、主语、称谓或敬语前后漂移。",
+          "跨句核对人物指代、省略主语、人称视角与前后承接关系。",
+          "需完整上下文或对话轮次，单句无法可靠判定"),
     _item("locale.date", "区域规范", "日期格式", "日期写法未符合目标地区或项目要求。",
           "核对原始日期含义、历法及目标地区格式，标记有歧义的日月顺序。",
           "需地区和历法；格式差异不能自动改变日期值"),
@@ -182,7 +208,68 @@ ALIASES.update({
     "拼写/转写": "language.spelling", "长音符号": "language.spelling",
     "缩写处理": "terminology.abbreviation", "否定": "accuracy.negation_logic",
     "否定/逻辑": "accuracy.negation_logic", "否定 / 逻辑": "accuracy.negation_logic",
+    "指令泄漏": "accuracy.instruction_leakage", "对话腔": "accuracy.instruction_leakage",
+    "instruction_leakage": "accuracy.instruction_leakage", "conversational_filler": "accuracy.instruction_leakage",
+    "过度拒答": "accuracy.refusal", "安全拒答": "accuracy.refusal", "refusal": "accuracy.refusal",
+    "复读循环": "accuracy.repetition_loop", "退化循环": "accuracy.repetition_loop", "repetition_loop": "accuracy.repetition_loop",
+    "过度润色": "accuracy.over_polishing", "语义漂移": "accuracy.over_polishing", "over_polishing": "accuracy.over_polishing",
+    "简繁混杂": "language.script_variant", "语种混杂": "language.script_variant", "code_switching": "language.script_variant",
+    "跨句指代": "style.context_coherence", "人称断裂": "style.context_coherence", "context_coherence": "style.context_coherence",
 })
+
+# Default engineering intervention layers recommended per taxonomy subtype.
+RECOMMENDED_LAYERS = {
+    "accuracy.mistranslation": ["prompt", "post_llm_qa", "human_checklist"],
+    "accuracy.omission": ["prompt", "post_llm_qa", "human_checklist"],
+    "accuracy.addition": ["prompt", "post_llm_qa", "human_checklist"],
+    "accuracy.untranslated": ["prompt", "post_deterministic", "human_checklist"],
+    "accuracy.overtranslation": ["pre_process", "prompt", "post_deterministic"],
+    "accuracy.overgeneration": ["prompt", "post_deterministic", "post_llm_qa"],
+    "accuracy.hallucination": ["prompt", "post_llm_qa", "human_checklist"],
+    "accuracy.culture_term": ["prompt", "post_llm_qa", "human_checklist"],
+    "accuracy.false_friend": ["prompt", "post_llm_qa", "human_checklist"],
+    "accuracy.language_identification": ["pre_process", "post_deterministic"],
+    "accuracy.overall_quality": ["human_checklist"],
+    "accuracy.negation_logic": ["prompt", "post_llm_qa", "human_checklist"],
+    "accuracy.instruction_leakage": ["prompt", "post_deterministic"],
+    "accuracy.refusal": ["prompt", "post_deterministic", "human_checklist"],
+    "accuracy.repetition_loop": ["post_deterministic", "human_checklist"],
+    "accuracy.over_polishing": ["prompt", "post_llm_qa", "human_checklist"],
+    "language.grammar": ["prompt", "post_llm_qa"],
+    "language.spelling": ["post_deterministic", "human_checklist"],
+    "language.punctuation": ["prompt", "post_deterministic"],
+    "language.typography": ["post_deterministic"],
+    "language.unintelligible": ["post_llm_qa", "human_checklist"],
+    "language.translationese": ["prompt", "post_llm_qa"],
+    "language.script_variant": ["prompt", "post_deterministic"],
+    "terminology.mistranslation": ["pre_process", "prompt", "post_deterministic"],
+    "terminology.inconsistent": ["pre_process", "post_deterministic", "post_llm_qa"],
+    "terminology.unapproved": ["pre_process", "post_deterministic"],
+    "terminology.abbreviation": ["pre_process", "prompt", "post_deterministic"],
+    "terminology.domain_context": ["prompt", "post_llm_qa", "human_checklist"],
+    "terminology.named_entity": ["pre_process", "prompt", "post_deterministic"],
+    "style.register": ["prompt", "post_llm_qa", "human_checklist"],
+    "style.tone": ["prompt", "post_llm_qa"],
+    "style.inconsistent": ["prompt", "post_llm_qa"],
+    "style.context_coherence": ["pre_process", "prompt", "post_llm_qa"],
+    "locale.date": ["prompt", "post_deterministic"],
+    "locale.number_currency": ["prompt", "post_deterministic"],
+    "locale.units": ["prompt", "post_deterministic"],
+    "locale.language_coverage": ["human_checklist"],
+    "audience.fact": ["post_llm_qa", "human_checklist"],
+    "audience.gender_bias": ["prompt", "post_llm_qa", "human_checklist"],
+    "audience.cultural_appropriateness": ["prompt", "human_checklist"],
+    "audience.compliance_safety": ["human_checklist"],
+    "design.truncation": ["post_deterministic", "human_checklist"],
+    "design.overlap": ["human_checklist"],
+    "design.encoding": ["pre_process", "post_deterministic"],
+    "design.protected_markup": ["pre_process", "prompt", "post_deterministic"],
+    "design.direction": ["pre_process", "post_deterministic", "human_checklist"],
+}
+
+
+def recommended_layers(code: str) -> list[str]:
+    return list(RECOMMENDED_LAYERS.get(str(code or ""), ["human_checklist"]))
 # These broad library labels span several subtypes. Without a recognized L2
 # label, choosing a single code would invent specificity.
 AMBIGUOUS_ALIASES = {

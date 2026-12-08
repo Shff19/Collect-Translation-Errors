@@ -17,7 +17,9 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import Field
 
 from . import VERSION
+from .analytics import build_analytics_matrix
 from .datasets import build_training, csv_export, research_jsonl, safe_csv_cell
+from .exports_rules import build_eval_pairs_jsonl, build_prompt_pack, build_rule_spec_package
 from .extract import grounded_case, probe_model_settings
 from .guard import LocalGuard
 from .jobs import Runner
@@ -86,6 +88,39 @@ class ProductionReviewRequest(Contract):
     language_pair: str | None = Field(default=None, max_length=40)
 
 
+class ObservedErrorRequest(Contract):
+    pair: str = Field(min_length=3, max_length=40)
+    domain: str = Field(default="general", max_length=100)
+    model_reported: str = Field(default="", max_length=200)
+    source_text: str = Field(min_length=2, max_length=12000)
+    translated_text: str = Field(min_length=2, max_length=12000)
+    corrected_text: str = Field(default="", max_length=12000)
+    taxonomy_code: str = Field(default="", max_length=100)
+    error_l1: str = Field(default="", max_length=100)
+    error_l2: str = Field(default="", max_length=100)
+    explanation: str = Field(default="", max_length=6000)
+    prevention: str = Field(default="", max_length=6000)
+    context: str = Field(default="", max_length=4000)
+    severity_original: str = Field(default="未知", max_length=40)
+    source_title: str = Field(default="", max_length=300)
+
+
+class RuleSpecUpdate(Contract):
+    version: int = Field(ge=1)
+    reviewer: str = Field(min_length=1, max_length=100)
+    review_note: str = Field(min_length=1, max_length=4000)
+    mitigation_layers: list[str] = Field(default_factory=list, max_length=10)
+    prompt_guidance: str = Field(default="", max_length=4000)
+    detector: dict | None = None
+
+
+class RuleDryRunRequest(Contract):
+    detector: dict | None = None
+    pair: str = Field(default="", max_length=40)
+    taxonomy_code: str = Field(default="", max_length=100)
+    only_reviewed: bool = False
+
+
 def query_params(request, names, limits=None):
     """Allowlisted, length-capped query parameters; unknown keys are ignored."""
     limits = limits or {}
@@ -121,7 +156,7 @@ def create_app(directory=None, testing=False):
     _status_routes(app, store, token)
     _collection_routes(app, store, runner, knowledge)
     _knowledge_routes(app, store, knowledge)
-    _export_routes(app, store)
+    _export_routes(app, store, knowledge)
     _static_routes(app)
     return app
 
@@ -146,6 +181,11 @@ def _status_routes(app, store, token):
     def dashboard(logs: bool = True):
         with store.connect() as conn:
             return {"stats": store.stats(conn), "plans": store.all("plan", conn), "runs": store.recent_runs(conn, include_logs=logs)}
+
+    @app.get("/api/analytics/matrix")
+    def analytics_matrix(request: Request):
+        params = query_params(request, ("scope", "pair", "domain", "origin"))
+        return build_analytics_matrix(store, params)
 
     @app.post("/api/shutdown")
     def shutdown():
@@ -344,9 +384,35 @@ def _knowledge_routes(app, store, knowledge):
     def review_knowledge(identifier: str, body: KnowledgeReview):
         return knowledge.review("knowledge_item", identifier, **body.model_dump())
 
+    @app.post("/api/knowledge/observed")
+    def add_observed_error(body: ObservedErrorRequest):
+        return knowledge.add_observed(body.model_dump())
+
     @app.get("/api/knowledge/rules")
     def knowledge_rules():
         return {"items": store.all("knowledge_rule")}
+
+    @app.post("/api/knowledge/rules/dry-run")
+    def dry_run_custom_rule(body: RuleDryRunRequest):
+        return knowledge.dry_run_rule("", **body.model_dump())
+
+    @app.get("/api/knowledge/rules/export.prompt-pack")
+    def knowledge_rules_prompt_pack(request: Request, format: str = "md", only_active: bool = False):
+        if format not in ("md", "json"):
+            raise Missing("护栏包导出格式仅支持 md 或 json。")
+        rows = knowledge.query_rules(query_params(request, KNOWLEDGE_RULE_FILTERS))
+        data, media, filename = build_prompt_pack(rows, fmt=format, only_active=only_active)
+        return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+    @app.get("/api/knowledge/rules/export.rule-spec")
+    def knowledge_rules_spec_export(request: Request, only_active: bool = False, with_dry_run: bool = False):
+        rows = knowledge.query_rules(query_params(request, KNOWLEDGE_RULE_FILTERS))
+        payload = build_rule_spec_package(rows, knowledge=knowledge if with_dry_run else None, only_active=only_active, with_dry_run=with_dry_run)
+        return Response(
+            json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="translation-rule-spec.json"'},
+        )
 
     @app.get("/api/knowledge/rules/export.{format}")
     def knowledge_rules_export(format: str, request: Request):
@@ -372,6 +438,14 @@ def _knowledge_routes(app, store, knowledge):
     @app.put("/api/knowledge/rules/{identifier}")
     def review_rule(identifier: str, body: KnowledgeReview):
         return knowledge.review("knowledge_rule", identifier, **body.model_dump())
+
+    @app.put("/api/knowledge/rules/{identifier}/spec")
+    def update_rule_spec(identifier: str, body: RuleSpecUpdate):
+        return knowledge.update_rule_spec(identifier, **body.model_dump())
+
+    @app.post("/api/knowledge/rules/{identifier}/dry-run")
+    def dry_run_saved_rule(identifier: str, body: RuleDryRunRequest):
+        return knowledge.dry_run_rule(identifier, **body.model_dump())
 
     @app.put("/api/knowledge/settings")
     def knowledge_settings(body: KnowledgeSettings):
@@ -440,7 +514,15 @@ def _knowledge_rules_csv(rows):
     return "\ufeff" + stream.getvalue()
 
 
-def _export_routes(app, store):
+def _export_routes(app, store, knowledge):
+    @app.get("/api/export/eval-pairs")
+    def export_eval_pairs(request: Request, include_knowledge: bool = False):
+        selected = store.query_cases(query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT}), all_rows=True)["items"]
+        k_items = knowledge.query({"status": "reviewed"}, all_rows=True)["items"] if include_knowledge else None
+        data = build_eval_pairs_jsonl(selected, k_items)
+        return Response(data, media_type="application/x-ndjson",
+                        headers={"Content-Disposition": 'attachment; filename="translation-errors-eval-pairs.jsonl"'})
+
     @app.get("/api/export/{kind}")
     def export(kind: str, request: Request):
         selected = store.query_cases(query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT}), all_rows=True)["items"]

@@ -418,7 +418,7 @@ if (typeof document !== "undefined") {
       </form>
       <div class="applied-scope"><strong>已应用范围：</strong>${e(appliedScope())}${f.run_id ? ` <button type="button" data-action="clear-run-filter">清除任务筛选</button>` : ""}<p id="filter-draft-note" role="status" hidden>筛选条件已修改，尚未应用。请先点击“筛选”，再导出当前范围或开始复核；排序将一并应用。</p></div>
     </div></section>
-    <section class="panel scope-export"><details><summary>导出当前筛选范围 · 共 ${data.total} 条（全部页）</summary><div class="actions"><button type="button" data-export="csv">导出 CSV</button><button type="button" data-export="jsonl">导出 JSONL</button><button type="button" data-export="training">训练数据 ZIP</button></div><p class="form-note">范围：${e(appliedScope())}。此处导出包含全部页，不受勾选影响。CSV 适合表格分析，JSONL 保留完整来源证据。训练 ZIP 仅纳入已复核、语言对已知且正确译文与错译不同的案例，并按来源分组、去重。</p></details>
+    <section class="panel scope-export"><details><summary>导出当前筛选范围 · 共 ${data.total} 条（全部页）</summary><div class="actions"><button type="button" data-export="csv">导出 CSV</button><button type="button" data-export="jsonl">导出 JSONL</button><button type="button" data-export="eval-pairs">对比回归评测集 JSONL</button><button type="button" data-export="training">训练数据 ZIP</button></div><p class="form-note">范围：${e(appliedScope())}。此处导出包含全部页，不受勾选影响。CSV 适合表格分析，JSONL 保留完整来源证据，对比回归评测集输出已复核的（原文 / 错译 / 正译）对照用于验证规则与 Prompt 改进。训练 ZIP 仅纳入已复核、语言对已知且正确译文与错译不同的案例，并按来源分组、去重。</p></details>
     <details${state.productionItems ? " open" : ""}><summary>导入生产实例${prodCount ? ` · 已存 ${prodCount} 条` : ""}</summary><p class="form-note">先看脱敏预览（遮住密钥、邮箱、本机 / 共享路径与指定客户名），确认后才写入；修改正文或客户名需重新预览。生产实例不进入训练导出；导出的清单用途是人工清单，不能据此自动判定。默认不监听文件夹。</p><div class="production-grid"><label>正文<textarea id="production-text" rows="4" placeholder="粘贴脱敏前的交付问题、错译说明或核查要点"></textarea></label><div><label>语言对（可选）<input id="production-pair" type="text" placeholder="如 en>zh"></label><label class="section-gap">要遮住的客户名（一行一个，不分大小写）<textarea id="production-names" rows="2"></textarea></label></div></div><div class="actions"><button type="button" data-action="production-preview">预览脱敏</button><button type="button" data-action="production-commit">确认写入</button><button type="button" data-action="production-checklist">导出人工清单</button><button type="button" data-action="production-checklist-approved">仅导出已核对清单</button><button type="button" data-action="production-list">管理已存记录${prodCount ? `（${prodCount}）` : ""}</button></div><pre id="production-preview" class="form-note production-preview-box" hidden></pre><div id="production-list-box">${renderProductionList()}</div></details></section>
     <section class="panel case-results">
       <div class="selection-bar"><div class="actions"><strong id="selection-count" role="status" aria-live="polite">${selectionSummary()}</strong><button type="button" data-action="select-page">全选本页</button><button type="button" data-action="clear-selection"${state.selected.size ? "" : " disabled"}>清除选择</button></div>
@@ -578,10 +578,10 @@ if (typeof document !== "undefined") {
     state.exporting = true; updateSelection();
     notice(ids ? `正在准备 ${ids.length} 条勾选案例…` : "正在准备已应用筛选范围的全部页…");
     try {
-      const filename = kind === "training" ? "translation-errors-training.zip" : `translation-errors.${kind}`;
+      const filename = kind === "training" ? "translation-errors-training.zip" : kind === "eval-pairs" ? "translation-errors-eval-pairs.jsonl" : `translation-errors.${kind}`;
       await downloadFile(`/api/export/${kind}?` + params, filename);
       notice(ids ? `已导出勾选的 ${ids.length} 条案例；CSV 使用公式转义，JSONL 保留完整来源证据。`
-        : kind === "training" ? "已导出当前范围内符合条件的训练案例；分组、去重及排除数量见 ZIP 内 manifest.json。" : "已导出已应用筛选范围的全部页。CSV 使用公式转义；JSONL 保留完整来源证据。");
+        : kind === "training" ? "已导出当前范围内符合条件的训练案例；分组、去重及排除数量见 ZIP 内 manifest.json。" : kind === "eval-pairs" ? "已导出已复核的错译 / 正译对比回归评测集 JSONL（排除生产脱敏实例）。" : "已导出已应用筛选范围的全部页。CSV 使用公式转义；JSONL 保留完整来源证据。");
     } finally { state.exporting = false; if (state.view === "cases") updateSelection(); }
   }
   document.addEventListener("click", async event => {
