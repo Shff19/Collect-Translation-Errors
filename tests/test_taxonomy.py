@@ -2,23 +2,43 @@
 import unittest
 
 from collector.taxonomy import (
-    ALIASES, PAIR_ALIASES, TAXONOMY, TAXONOMY_NOTE, TAXONOMY_VERSION, classify, classify_case,
+    ALIASES, MITIGATION_LAYERS, PAIR_ALIASES, RECOMMENDED_LAYERS, TAXONOMY,
+    TAXONOMY_NOTE, TAXONOMY_VERSION, classify, classify_case, recommended_layers,
 )
 
 
 class TaxonomyTests(unittest.TestCase):
     def test_catalog_is_seven_local_dimensions_with_unique_subtypes(self):
-        self.assertEqual(len(TAXONOMY), 40)
+        self.assertEqual(len(TAXONOMY), 46)
         self.assertEqual(len({item["code"] for item in TAXONOMY}), len(TAXONOMY))
         self.assertEqual({item["dimension"] for item in TAXONOMY}, {
             "准确性", "语言规范", "术语", "风格", "区域规范", "受众适配", "设计与标记",
         })
-        self.assertEqual(TAXONOMY_VERSION, "local_mapping_v1")
+        self.assertEqual(TAXONOMY_VERSION, "local_mapping_v2")
         self.assertIn("本地映射", TAXONOMY_NOTE)
         for item in TAXONOMY:
             self.assertEqual(set(item), {"code", "dimension", "label", "definition", "check", "limitations"})
             self.assertTrue(all(isinstance(value, str) and value for value in item.values()))
             self.assertIn("不自动判错或改写译文", item["limitations"])
+            layers = recommended_layers(item["code"])
+            self.assertTrue(layers and set(layers) <= set(MITIGATION_LAYERS))
+        self.assertEqual(set(RECOMMENDED_LAYERS), {item["code"] for item in TAXONOMY})
+
+    def test_llm_specific_subtypes_and_aliases_map_cleanly(self):
+        cases = [
+            ("准确性", "指令泄漏", "accuracy.instruction_leakage"),
+            ("", "conversational_filler", "accuracy.instruction_leakage"),
+            ("准确性", "过度拒答", "accuracy.refusal"),
+            ("", "repetition_loop", "accuracy.repetition_loop"),
+            ("准确性", "过度润色", "accuracy.over_polishing"),
+            ("语言规范", "简繁混杂", "language.script_variant"),
+            ("风格", "跨句指代", "style.context_coherence"),
+        ]
+        for l1, l2, expected in cases:
+            with self.subTest(l1=l1, l2=l2):
+                result = classify(l1, l2)
+                self.assertFalse(result["unmapped"])
+                self.assertEqual(result["taxonomy_code"], expected)
 
     def test_every_canonical_subtype_round_trips_under_its_dimension(self):
         for item in TAXONOMY:

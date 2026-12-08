@@ -1,5 +1,16 @@
 # Translation Errors · 修改历史
 
+## 1.2.0 · 2026-12-08 · LLM 错译系统数据库与规则落地闭环
+
+- **LLM 特有错误分类扩展（`collector/taxonomy.py`）**：升级至 `local_mapping_v2`（完全保留 v1 全部 40 个分类代码），新增 6 个 LLM 翻译常见失败模式子类：`accuracy.instruction_leakage`（指令泄漏 / 对话腔）、`accuracy.refusal`（过度拒答 / 安全拦截）、`accuracy.repetition_loop`（复读 / 退化循环）、`accuracy.over_polishing`（过度润色 / 语义漂移）、`language.script_variant`（语种 / 简繁混杂）、`style.context_coherence`（跨句指代断裂），并为全部 46 个子类配置默认推荐的 5 级工程干预层级（`MITIGATION_LAYERS` / `RECOMMENDED_LAYERS`）。
+- **规则工程化规格与离线回测引擎（`collector/rules_engine.py`、`collector/knowledge.py`）**：
+  - 规则整理自动聚合支持条目中的真实预防建议（`prevention_digest`）、声明模型分布（`models_reported`）与已复核优先的正反例对照（`contrastive_examples`），同时保持原 `examples` 顺序不变。
+  - 新增 `PUT /api/knowledge/rules/{id}/spec` 支持为规则编写干预层级、Prompt 约束条款与可选的确定性检测器（内置 `regex_target`、`regex_source_target`、`placeholder_mismatch`、`number_mismatch`、`untranslated_ratio` 五种纯本地安全模式，带 ReDoS 嵌套量词拦截与输入截断）；修改已启用规则的工程规格会自动退回草案以遵守重新审批要求。
+  - 新增 `POST /api/knowledge/rules/{id}/dry-run` 与 `/api/knowledge/rules/dry-run` 离线回测接口，基于库内 `(原文, 错译, 正确译文)` 句对输出命中错译数、误报正译数与样例线索，不修改数据、不自动判错或改写译文。
+- **多维错误分析矩阵（`collector/analytics.py`、`web/knowledge.js`）**：新增只读接口 `GET /api/analytics/matrix` 与知识页「系统分析」页签，提供模型 × 错误维度画像、高频规则缺口（高发但未启用或未配工程方案）及干预层级分布，并显式声明样本数不代表模型真实错误率。
+- **实测 LLM 错译结构化录入与评测 JSONL 导入（`collector/knowledge.py`、`collector/knowledge_import.py`）**：知识层新增独立性质 `observed`（实测 LLM 实例），新增 `POST /api/knowledge/observed` 快捷录入与 `.jsonl` 评测日志安全预览/入库；与公网证据案例表严格隔离，默认待复核，不进入原训练导出。
+- **工程落地导出套件（`collector/exports_rules.py`、`collector/app.py`、`web/app.js`、`web/knowledge.js`）**：在不改动任何既有导出契约的前提下，新增 3 种导出：`GET /api/knowledge/rules/export.prompt-pack`（Markdown / JSON Prompt 护栏参考包）、`GET /api/knowledge/rules/export.rule-spec`（按干预层级分组的规则工程规范包，可选附带离线回测摘要）与 `GET /api/export/eval-pairs`（已复核错译/正译对比回归评测集 JSONL，自动排除生产脱敏实例）。
+
 ## 1.1.1 · 2026-12-03 · 版本标识
 
 `collector.VERSION`、`/api/health` 和 `/api/bootstrap` 现在报告 11 月 25 日记录的 1.1.1。

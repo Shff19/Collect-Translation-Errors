@@ -441,3 +441,42 @@ test("rule export builds human checklist, csv and jsonl URLs and blocks unapplie
   app.knowledge.clearFilterDraft();
   assert.equal(app.knowledge.hasFilterDraft(), false);
 });
+
+test("analytics tab, rule engineering exports, and rule spec UI work cleanly", async () => {
+  const downloads = [];
+  const app = start(url => {
+    if (url.startsWith("/api/analytics/matrix")) {
+      return {
+        summary: {items_total: 4, items_reviewed: 2, distinct_models: 1, rules_engineered: 1, rules_total: 2, rules_with_detector: 1},
+        model_matrix: [{model: "gpt-5-test", total: 4, reviewed: 2, by_dimension: {"准确性": 4}, top_subtypes: [{code: "accuracy.instruction_leakage", label: "指令泄漏 / 对话腔", count: 4}]}],
+        rule_gaps: [{pair: "en>zh", domain: "technical", taxonomy_code: "accuracy.instruction_leakage", label: "指令泄漏 / 对话腔", total: 4, reviewed: 2, rule_id: "r1", rule_status: "draft", has_prompt_guidance: false, has_detector: false}],
+        dimension_breakdown: [{dimension: "准确性", total: 4, reviewed: 2}],
+        layer_distribution: [{layer: "prompt", label: "Prompt 约束", count: 4}],
+        honesty: "统计仅反映当前已收录/已复核样本数量。",
+      };
+    }
+    return undefined;
+  });
+  app.ctx.downloadFile = async (url, filename) => { downloads.push({url, filename}); };
+
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"analytics"}}, app.ctx);
+  const html = await app.knowledge.renderView(app.ctx.api);
+  assert.match(html, /gpt-5-test/);
+  assert.match(html, /高频规则缺口/);
+  assert.match(html, /样本数量/);
+
+  assert.equal(app.knowledge.ruleExportUrl("prompt-pack-md"), "/api/knowledge/rules/export.prompt-pack?format=md");
+  assert.equal(app.knowledge.ruleExportUrl("rule-spec"), "/api/knowledge/rules/export.rule-spec?with_dry_run=true");
+  await app.knowledge.handleClick({dataset:{knowledgeRuleExport:"prompt-pack-md"}}, app.ctx);
+  assert.equal(downloads[0].filename, "translation-prompt-pack.md");
+
+  const detail = app.knowledge.ruleDetail({
+    id: "r1", version: 2, status: "draft", label: "指令泄漏 / 对话腔", taxonomy_code: "accuracy.instruction_leakage",
+    scope: {pair: "en>zh", domain: "technical"}, check: "检查对话腔", limitations: "不自动判错",
+    support_total: 2, support_reviewed: 1, mitigation_layers: ["prompt", "post_deterministic"],
+    prompt_guidance: "只输出译文", prevention_digest: ["禁止寒暄前缀"], models_reported: {"gpt-5-test": 2},
+  }, app.ctx);
+  assert.match(detail, /knowledge-rule-spec/);
+  assert.match(detail, /离线回测当前检测器/);
+  assert.match(detail, /禁止寒暄前缀/);
+});

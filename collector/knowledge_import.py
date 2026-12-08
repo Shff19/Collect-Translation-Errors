@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import re
 import zipfile
 from collections import Counter
@@ -327,3 +328,98 @@ def parse_csv(content: bytes, filename: str) -> dict:
     if not found:
         raise ValueError("没有识别到 CSV 表头；支持活库 18/20 列或错误明细 15 列。")
     return _result(items, errors, ["CSV"], [], scanned, filename, digest)
+
+
+def _jsonl_str(obj: dict, *keys: str) -> str:
+    for key in keys:
+        val = obj.get(key)
+        if val is not None and str(val).strip():
+            return _text(val)
+    return ""
+
+
+def parse_jsonl(content: bytes, filename: str) -> dict:
+    """Read UTF-8 JSONL LLM translation evaluation logs as unverified knowledge items."""
+    filename, digest = _content(content, filename)
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("JSONL 必须使用 UTF-8 编码。") from exc
+    if _CONTROL.search(text):
+        raise ValueError("JSONL 含无效控制字符。")
+    items, errors, scanned = [], [], 0
+    for row_number, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        scanned += 1
+        if scanned > MAX_ROWS:
+            raise ValueError("单次导入最多 20,000 条。")
+        try:
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                raise ValueError("每行必须是 JSON 对象。")
+            source_text = _jsonl_str(obj, "source_text", "source", "src", "原文")
+            translated_text = _jsonl_str(obj, "translated_text", "hypothesis", "translation", "output", "mt", "错误译文")
+            if not source_text or not translated_text:
+                raise ValueError("缺少必填原文（source_text / source）或错误译文（translated_text / hypothesis）。")
+            corrected_text = _jsonl_str(obj, "corrected_text", "reference", "ref", "corrected", "target", "正确译文")
+            raw_pair = _jsonl_str(obj, "pair", "language_pair", "语种对", "语对")
+            raw_src_lang = _jsonl_str(obj, "source_lang", "src_lang", "源语言")
+            raw_tgt_lang = _jsonl_str(obj, "target_lang", "tgt_lang", "目标语言")
+            if raw_pair:
+                src_lang, tgt_lang, pair, src_orig, tgt_orig = _pair(raw_pair, raw_src_lang, raw_tgt_lang)
+                pair_orig = raw_pair
+            elif raw_src_lang and raw_tgt_lang:
+                raw_combined = f"{raw_src_lang}>{raw_tgt_lang}"
+                src_lang, tgt_lang, pair, src_orig, tgt_orig = _pair(raw_combined, raw_src_lang, raw_tgt_lang)
+                pair_orig = raw_combined
+            else:
+                src_lang, tgt_lang, pair, src_orig, tgt_orig, pair_orig = "unknown", "unknown", "unknown>unknown", "", "", ""
+            raw_url = _jsonl_str(obj, "source_url", "url", "参考链接")
+            url = public_url(raw_url) if raw_url else ""
+            raw_type = _jsonl_str(obj, "entry_type").lower()
+            entry_type = raw_type if raw_type in ("observed", "reported", "reconstructed", "pattern") else "observed"
+            l1 = _jsonl_str(obj, "error_l1", "error_type", "dimension", "错误类型（一级）")
+            l2 = _jsonl_str(obj, "error_l2", "taxonomy_code", "subtype", "错误类型（二级）")
+            items.append({
+                "entry_type": entry_type,
+                "source_lang": src_lang,
+                "target_lang": tgt_lang,
+                "pair": pair,
+                "source_lang_original": src_orig,
+                "target_lang_original": tgt_orig,
+                "pair_original": pair_orig,
+                "error_l1": l1,
+                "error_l2": l2,
+                "domain": _jsonl_str(obj, "domain", "content_type", "category", "行业领域"),
+                "source_text": source_text,
+                "translated_text": translated_text,
+                "corrected_text": corrected_text,
+                "explanation": _jsonl_str(obj, "explanation", "error_analysis", "reason", "note", "错误说明"),
+                "prevention": _jsonl_str(obj, "prevention", "mitigation", "预防建议"),
+                "context": _jsonl_str(obj, "context", "prompt_context", "prompt", "语境"),
+                "model_reported": _jsonl_str(obj, "model_reported", "model", "model_name", "system", "模型"),
+                "source_title": _jsonl_str(obj, "source_title", "title", "来源标题") or f"JSONL 评测导入：{filename}",
+                "source_url": url,
+                "record_date": _jsonl_str(obj, "record_date", "date", "记录日期"),
+                "frequency": _jsonl_str(obj, "frequency", "出现频率") or "未知",
+                "severity_original": _jsonl_str(obj, "severity_original", "severity", "严重程度") or "未知",
+                "citation_kind": _jsonl_str(obj, "citation_kind") or ("实测 LLM 评测导入" if entry_type == "observed" else "JSONL 资料导入"),
+                "source_status": "",
+                "status_original": "",
+                "intake_version": "jsonl-eval-v1",
+                "external_id": _jsonl_str(obj, "id", "external_id", "case_id"),
+                "provenance": {
+                    "file": filename,
+                    "file_sha256": digest,
+                    "sheet": "JSONL",
+                    "row": row_number,
+                    "external_id": _jsonl_str(obj, "id", "external_id", "case_id"),
+                },
+            })
+        except (ValueError, json.JSONDecodeError) as exc:
+            errors.append({"sheet": "JSONL", "row": row_number, "message": str(exc)})
+    if not scanned:
+        raise ValueError("JSONL 文件为空。")
+    return _result(items, errors, ["JSONL"], [], scanned, filename, digest)

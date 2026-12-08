@@ -7,11 +7,15 @@ import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
+from .rules_engine import DETECTOR_MODES, dry_run_detector, validate_detector
 from .schema import Plan, normalized, now
 from .store import Conflict, Missing, encode
-from .taxonomy import TAXONOMY, classify, classify_case
+from .taxonomy import MITIGATION_LAYERS, TAXONOMY, classify, classify_case, recommended_layers
 
-ENTRY_TYPES = {"reported": "来源报告的实例", "reconstructed": "教学重构", "statistical": "研究统计结论", "pattern": "语言错误模式", "source_note": "正文研究线索"}
+ENTRY_TYPES = {
+    "reported": "来源报告的实例", "observed": "实测 LLM 实例", "reconstructed": "教学重构",
+    "statistical": "研究统计结论", "pattern": "语言错误模式", "source_note": "正文研究线索",
+}
 KNOWLEDGE_STATUSES = {"pending": "待复核", "reviewed": "知识已复核", "deprecated": "已停用"}
 RULE_STATUSES = {"draft": "草案", "active": "已启用", "retired": "已停用"}
 DEFAULTS = {"enabled": False, "interval_minutes": 60, "pair_target": 100, "next_run": None}
@@ -59,14 +63,16 @@ class Knowledge:
             return value
 
     def preview(self, content, filename):
-        from .knowledge_import import parse_csv, parse_workbook
+        from .knowledge_import import parse_csv, parse_jsonl, parse_workbook
         filename = filename.replace("\\", "/").split("/")[-1][:200]
         if filename.lower().endswith(".xlsx"):
             parsed = parse_workbook(content, filename)
         elif filename.lower().endswith(".csv"):
             parsed = parse_csv(content, filename)
+        elif filename.lower().endswith(".jsonl"):
+            parsed = parse_jsonl(content, filename)
         else:
-            raise ValueError("仅接受 .xlsx 或 UTF-8 .csv 文件。")
+            raise ValueError("仅接受 .xlsx、UTF-8 .csv 或 UTF-8 .jsonl 文件。")
         items = []
         for raw in parsed["items"]:
             item = {**raw, **classify(raw.get("error_l1", ""), raw.get("error_l2", "")), "status": "pending", "version": 1, "reviews": []}
@@ -96,6 +102,99 @@ class Knowledge:
     def high_risk(item):
         return bool(re.search("医疗|医药|健康|法律|合同|金融|财会|安全|专利", item.get("domain", ""))
                     and item.get("severity_original", "") in ("致命", "严重"))
+
+    def add_observed(self, data: dict):
+        """Record a self-observed LLM translation error into the knowledge layer (never a web-grounded case)."""
+        raw_pair = re.sub(r"(?:->|→)", ">", str(data.get("pair") or "").strip())
+        pair = Plan.pairs([raw_pair])[0]
+        src_lang, tgt_lang = pair.split(">", 1)
+        source_text = str(data.get("source_text") or "").strip()
+        translated_text = str(data.get("translated_text") or "").strip()
+        if len(source_text) < 2 or len(translated_text) < 2:
+            raise ValueError("原文和错误译文均须至少 2 个字符。")
+        corrected_text = str(data.get("corrected_text") or "").strip()
+        model_reported = str(data.get("model_reported") or "").strip()
+        domain = str(data.get("domain") or "").strip() or "general"
+        explanation = str(data.get("explanation") or "").strip()
+        prevention = str(data.get("prevention") or "").strip()
+        context = str(data.get("context") or "").strip()
+        severity = str(data.get("severity_original") or "").strip() or "未知"
+        code = str(data.get("taxonomy_code") or "").strip()
+        if code:
+            definition = next((t for t in TAXONOMY if t["code"] == code), None)
+            if not definition:
+                raise ValueError("请选择有效的本地分类。")
+            classification = {
+                "taxonomy_code": code,
+                "dimension": definition["dimension"],
+                "label": definition["label"],
+                "classification_basis": "实测录入时指定的本地分类；待复核确认。",
+                "unmapped": False,
+                "classification_manual": True,
+            }
+        else:
+            classification = classify(data.get("error_l1", ""), data.get("error_l2", ""))
+        item = {
+            **classification,
+            "entry_type": "observed",
+            "status": "pending",
+            "version": 1,
+            "pair": pair,
+            "source_lang": src_lang,
+            "target_lang": tgt_lang,
+            "domain": domain,
+            "source_text": source_text,
+            "translated_text": translated_text,
+            "corrected_text": corrected_text,
+            "explanation": explanation,
+            "prevention": prevention,
+            "context": context,
+            "model_reported": model_reported,
+            "error_l1": classification.get("dimension", ""),
+            "error_l2": classification.get("label", ""),
+            "source_title": str(data.get("source_title") or "").strip() or "本地实测 LLM 错译记录",
+            "source_url": "",
+            "citation_kind": "实测 LLM 观察记录",
+            "severity_original": severity,
+            "frequency": "未知",
+            "intake_version": "observed-v1",
+            "evidence_verified": False,
+            "reviewer": "",
+            "review_note": "",
+            "reviews": [],
+        }
+        item["require_second_review"] = self.high_risk(item)
+        key = self.import_key(item)
+        source_entry = {
+            "entry_type": "observed",
+            "source_text": source_text,
+            "translated_text": translated_text,
+            "corrected_text": corrected_text,
+            "explanation": explanation,
+            "model_reported": model_reported,
+            "domain": domain,
+            "error_l1": item["error_l1"],
+            "error_l2": item["error_l2"],
+            "citation_kind": "实测 LLM 观察记录",
+            "recorded_at": now(),
+        }
+        with self.store.connect(True) as conn:
+            row = conn.execute("SELECT body FROM records WHERE kind='knowledge_item' AND fingerprint=?", [key]).fetchone()
+            if row:
+                body = json.loads(row[0])
+                sources = body.setdefault("sources", [])
+                sources.append(source_entry)
+                body["version"] += 1
+                body["require_second_review"] = body.get("require_second_review", False) or item["require_second_review"]
+                body["conflicting_sources"] = len({digest([s.get("entry_type"), s.get("translated_text"), s.get("corrected_text"), s.get("error_l2")]) for s in sources}) > 1
+                saved = self.store._put(conn, "knowledge_item", body, key)
+                inserted = False
+            else:
+                body = {**item, "sources": [source_entry], "conflicting_sources": False}
+                saved = self.store._put(conn, "knowledge_item", body, key)
+                inserted = True
+        self.organize()
+        return {"item": saved, "inserted": inserted}
 
     def commit(self, identifier):
         with self.store.connect(True) as conn:
@@ -289,6 +388,71 @@ class Knowledge:
         self.organize()
         return saved
 
+    def update_rule_spec(self, identifier, version, reviewer, review_note, mitigation_layers=None, prompt_guidance="", detector=None):
+        """Author or update engineering mitigation specs on a rule; active rules return to draft."""
+        if not normalized(reviewer) or not normalized(review_note):
+            raise ValueError("请填写修订人与本次修订说明。")
+        layers = list(dict.fromkeys(str(x).strip() for x in (mitigation_layers or []) if str(x).strip()))
+        if any(layer not in MITIGATION_LAYERS for layer in layers):
+            raise ValueError("干预层级包含无效选项。")
+        guidance = str(prompt_guidance or "").strip()[:4000]
+        clean_detector = validate_detector(detector)
+        with self.store.connect(True) as conn:
+            rule = self.store.get("knowledge_rule", identifier, conn)
+            if rule["version"] != version:
+                raise Conflict("规则已更新，请重新打开后再保存工程规格。")
+            new_status = "draft" if rule.get("status") == "active" else rule.get("status", "draft")
+            reviews = rule.setdefault("reviews", [])
+            reviews.append({
+                "time": now(), "reviewer": reviewer, "note": review_note,
+                "requested_status": new_status, "version": version, "action": "spec_update",
+            })
+            rule.update(
+                mitigation_layers=layers or recommended_layers(rule.get("taxonomy_code", "")),
+                prompt_guidance=guidance,
+                detector=clean_detector,
+                status=new_status,
+                reviewer=reviewer,
+                review_note=review_note,
+                version=version + 1,
+            )
+            return self.store._put(conn, "knowledge_rule", rule)
+
+    def dry_run_rule(self, identifier="", detector=None, pair="", taxonomy_code="", only_reviewed=False):
+        """Run an offline regression check of a deterministic detector against library items."""
+        rule = self.store.get("knowledge_rule", identifier) if identifier else None
+        eff_detector = detector if detector is not None else (rule.get("detector") if rule else None)
+        if not eff_detector:
+            raise ValueError("请先配置确定性检测器，再执行离线回测。")
+        eff_pair = str(pair or (rule.get("scope", {}).get("pair") if rule else "") or "").strip()
+        eff_code = str(taxonomy_code or (rule.get("taxonomy_code") if rule else "") or "").strip()
+        clauses = [
+            "kind='knowledge_item'",
+            "IFNULL(json_extract(body,'$.status'),'') != 'deprecated'",
+            "IFNULL(json_extract(body,'$.entry_type'),'') NOT IN ('source_note','statistical')",
+        ]
+        values = []
+        if only_reviewed:
+            clauses.append("json_extract(body,'$.status')='reviewed'")
+        if eff_pair:
+            clauses.append("lower(IFNULL(json_extract(body,'$.pair'),''))=lower(?)")
+            values.append(eff_pair)
+        if eff_code:
+            clauses.append("json_extract(body,'$.taxonomy_code')=?")
+            values.append(eff_code)
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT body FROM records WHERE " + " AND ".join(clauses) + " ORDER BY created DESC, rowid DESC",
+                values,
+            ).fetchall()
+        items = [json.loads(row[0]) for row in rows]
+        report = dry_run_detector(eff_detector, items)
+        return {
+            **report,
+            "rule_id": identifier or "",
+            "scope": {"pair": eff_pair, "taxonomy_code": eff_code, "only_reviewed": bool(only_reviewed)},
+        }
+
     def _records_by_ids(self, conn, kind, identifiers):
         found = {}
         for start in range(0, len(identifiers), 400):
@@ -472,13 +636,36 @@ class Knowledge:
         # Any changed evidence sends enabled rules back to draft. This
         # prevents an old approval being carried into new generalizations.
         status = "draft" if prior.get("status") == "active" and changed_support else prior.get("status", "draft")
+        prioritized = sorted(support, key=lambda i: (i["status"] != "reviewed", i.get("entry_type") != "reported"))
+        preventions = list(dict.fromkeys(
+            normalized(i.get("prevention", "")) for i in prioritized if normalized(i.get("prevention", ""))
+        ))[:5]
+        models_counter = Counter(
+            normalized(i.get("model_reported", "")) for i in support if normalized(i.get("model_reported", ""))
+        )
+        models_reported = dict(models_counter.most_common(10))
+        contrastive = [
+            {k: i.get(k, "") for k in ("id", "source_text", "translated_text", "corrected_text", "explanation", "model_reported", "entry_type", "status")}
+            for i in prioritized
+            if str(i.get("source_text") or "").strip()
+            and str(i.get("translated_text") or "").strip()
+            and str(i.get("corrected_text") or "").strip()
+            and normalized(i.get("corrected_text", "")) != normalized(i.get("translated_text", ""))
+        ][:5]
         rule = {**prior, "group_key": group_key, "support_signature": support_signature,
             "scope": {"pair": pair, "domain": domain}, "taxonomy_code": code,
             "dimension": definition["dimension"], "label": definition["label"], "check": definition["check"], "limitations": definition["limitations"],
             "support_ids": sorted(i["id"] for i in support), "support_total": len(support), "support_reviewed": sum(i["status"] == "reviewed" for i in support),
             "reported_total": sum(i["entry_type"] == "reported" for i in support), "reconstructed_total": sum(i["entry_type"] in ("reconstructed", "pattern") for i in support),
+            "observed_total": sum(i["entry_type"] == "observed" for i in support),
             "sources": sorted({s.get("source_url", "") for i in support for s in i.get("sources", []) if s.get("source_url")}),
             "examples": [{k: i.get(k, "") for k in ("id", "source_text", "translated_text", "corrected_text", "entry_type", "status")} for i in support[:3]],
+            "prevention_digest": preventions,
+            "models_reported": models_reported,
+            "contrastive_examples": contrastive,
+            "mitigation_layers": prior.get("mitigation_layers") or recommended_layers(code),
+            "prompt_guidance": prior.get("prompt_guidance", ""),
+            "detector": prior.get("detector", None),
             "status": status, "stale": False, "version": prior.get("version", 0) + int(changed_support or not prior), "reviews": prior.get("reviews", []),
             "basis": "本地分类配置生成的人工 QA 核查清单；支持数不是错误频率。"}
         self.store._put(conn, "knowledge_rule", rule, group_key)
