@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Translation Errors · 翻译错误案例库</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/common.js" defer></script>
+  <script src="/assets/knowledge.js" defer></script>
+  <script src="/assets/app.js" defer></script>
+<!-- HS BRAND: generated -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIiB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJvbGU9ImltZyIgYXJpYS1sYWJlbGxlZGJ5PSJ0aXRsZSBkZXNjIj48dGl0bGUgaWQ9InRpdGxlIj5IUyDigJQgQnJ1c2ggZmF2aWNvbjwvdGl0bGU+PGRlc2MgaWQ9ImRlc2MiPlNhbWUgYnJ1c2ggb3V0bGluZSwgcmVkdWNlZCBmaW5lIHRleHR1cmUgZm9yIHNtYWxsIGljb25zLjwvZGVzYz48cmVjdCB3aWR0aD0iNTEyIiBoZWlnaHQ9IjUxMiIgcng9Ijk2IiBmaWxsPSIjRTgyODFFIiAvPjxnIGZpbGw9IiNGRkZGRkYiIGRhdGEtbWFyaz0iaHMtaW5rLWNvbXBhY3QiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDMzLjcgMTQ2LjIpIHNjYWxlKC45KSI+CiAgICA8cGF0aCBkPSJNMCAwSDQ4Vjg0UTQ4IDk2IDYwIDk2SDEzMlExNDQgOTYgMTQ0IDg0VjBIMTkyVjI0MEgxNDRWMTU2UTE0NCAxNDQgMTMyIDE0NEg2MFE0OCAxNDQgNDggMTU2VjI0MEgwWiIgLz4KICAgIDxwYXRoIGZpbGwtcnVsZT0iZXZlbm9kZCIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMCA5LjYpIHNjYWxlKDEgLjkyKSIgZD0iTTQ5MyAtMThMNDgzIC0xMEw0ODUgLTE3TDQ3NiAtMTJMNDc0IC0xOUM0NTEgLTE2IDQzNSAtMjIgNDA2IC0yMkMzNTIgLTIyIDI5MyAtNiAyNjAgMjlMMjU0IDM1TDI1NiAzNkwyNDkgNDJMMjUxIDQyTDI0NiA0OUMyMzUgNzAgMjM4IDg5IDI1NyAxMDVDMjgwIDEyNyAzMzAgMTM1IDM2NiAxNTFDMzk1IDE2NCA0MTQgMTc3IDQwOCAxOTRDNDAwIDIxOSAzNDkgMjM0IDMwNSAyMjhDMjczIDIyNCAyNDAgMjA3IDIxNCAxODFMMjIxIDIwMkwyMTcgMTk3QzIyNyAyMjEgMjQzIDI0MiAyNzEgMjU1QzMxOCAyNzUgMzgxIDI2NyA0MjMgMjQxQzQ1OCAyMTkgNDc2IDE4NyA0NjIgMTU1QzQ0OCAxMjMgNDA5IDEwNyAzNjggOTNDMzI2IDc5IDI4NyA3MSAyODcgNTRDMjg3IDM0IDM0MCAxNSAzODMgMThDNDA2IDIwIDQyOSAyNiA0NDggMzdMNDMzIDYyQzQ0NSA1NSA0NTMgNDggNDYwIDM5TDQ1NyA0MEM0NzUgMjAgNDg0IDMgNDkzIC0xOFoiIC8+CiAgPC9nPgo8L3N2Zz4K">
+<style id="hs-brand-style">
+
+:root {
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", -apple-system,
+    BlinkMacSystemFont, "Microsoft YaHei UI", "Microsoft YaHei",
+    "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", "Songti SC", STSong,
+    "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", SimSun, Georgia, serif;
+  --font-reading: var(--font-ui);
+  --font-mono: "Cascadia Mono", Consolas, "SFMono-Regular", Menlo,
+    "Liberation Mono", "Sarasa Mono SC", "Microsoft YaHei UI", monospace;
+  --fs-page: 1.5rem;
+  --fs-title: 1.125rem;
+  --fs-body: .875rem;
+  --fs-table: .8125rem;
+  --fs-seg: 1rem;
+  --fs-caption: .75rem;
+  --fs-code: .8125rem;
+  --lh-body: 1.6;
+  --lh-seg: 1.8;
+  --lh-table: 1.55;
+  --lh-code: 1.65;
+  --fw-normal: 400;
+  --fw-medium: 600;
+  --fw-strong: 700;
+}
+
+
+.hs-type:where([data-density="comfortable"]) {
+  --fs-page: 1.5rem; --fs-title: 1.125rem;
+  --fs-body: .875rem; --fs-table: .8125rem; --fs-seg: 1rem;
+  --fs-caption: .75rem; --fs-code: .8125rem;
+  --lh-body: 1.6; --lh-seg: 1.8;
+}
+.hs-type:where([data-density="compact"]) {
+  --fs-page: 1.25rem; --fs-title: .9375rem;
+  --fs-body: .8125rem; --fs-table: .8125rem; --fs-seg: .875rem;
+  --fs-caption: .75rem; --fs-code: .8125rem;
+  --lh-body: 1.55; --lh-seg: 1.7;
+}
+.hs-type {
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  font-weight: var(--fw-normal);
+}
+
+:where(.hs-type) :where(button, input, select, textarea) {
+  font: inherit;
+  letter-spacing: inherit;
+}
+:where(.hs-type) :where(.hs-page-title, .hs-title) {
+  font-family: var(--font-ui);
+  font-weight: var(--fw-medium);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+:where(.hs-type) .hs-page-title { font-size: var(--fs-page); }
+:where(.hs-type) .hs-title { font-size: var(--fs-title); }
+:where(.hs-type) .hs-caption { font-size: var(--fs-caption); line-height: 1.6; }
+:where(.hs-type) .hs-table { font-size: var(--fs-table); line-height: var(--lh-table); }
+:where(.hs-type) .hs-reading {
+  font-family: var(--font-reading);
+  font-size: var(--fs-seg);
+  line-height: var(--lh-seg);
+  overflow-wrap: anywhere;
+  word-break: normal;
+  line-break: auto;
+  letter-spacing: normal;
+}
+
+:where(.hs-type) .hs-preserve { white-space: pre-wrap; }
+:where(.hs-type) .hs-num {
+  font-variant-numeric: lining-nums tabular-nums;
+}
+:where(.hs-type) .hs-mono {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  letter-spacing: normal;
+}
+:where(.hs-type) .hs-code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-code);
+  line-height: var(--lh-code);
+  font-variant-ligatures: none;
+  letter-spacing: normal;
+  tab-size: 4;
+}
+:where(.hs-type) .hs-badge {
+  font-size: var(--fs-caption);
+  font-weight: var(--fw-medium);
+  line-height: 1.5;
+}
+
+:where(.hs-type) .hs-acronym { letter-spacing: .025em; }
+:where(.hs-type) .hs-strong { font-weight: var(--fw-strong); }
+
+
+:root { --hs-logo-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDQiIGhlaWdodD0iNTkiIHZpZXdCb3g9Ii0xMiAtMjQgNTE4IDI5MiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InRpdGxlIGRlc2MiPgogIDx0aXRsZSBpZD0idGl0bGUiPkhTIOKAlCDojYnkuabnrJTlir8gwrcg6aOe55m954mIPC90aXRsZT4KICA8ZGVzYyBpZD0iZGVzYyI+57qv57qiIEhT44CCSCDkvb/nlKjlpJbmlrnlhoXlnIbnmoTnqLPlrprnu5PmnoTvvJtTIOS7peavm+eslOaPkOaMieOAgeWbnumUi+OAgeeUqeWwvuWSjOmAj+aYjumjnueZveihqOi+vuiNieS5pueslOWKv+OAgumjnueZveS4uuefoumHj+mVguepuu+8jOmaj+iDjOaZr+mAj+WHuuOAgjwvZGVzYz4KICA8ZyBpZD0iaHMtbWFyayIgZmlsbD0iI0U4MjgxRSI+CiAgICA8cGF0aCBpZD0iaCIgZD0iTTAgMEg0OFY4NFE0OCA5NiA2MCA5NkgxMzJRMTQ0IDk2IDE0NCA4NFYwSDE5MlYyNDBIMTQ0VjE1NlExNDQgMTQ0IDEzMiAxNDRINjBRNDggMTQ0IDQ4IDE1NlYyNDBIMFoiIC8+CiAgICA8cGF0aCBpZD0icyIgZmlsbC1ydWxlPSJldmVub2RkIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwIDkuNikgc2NhbGUoMSAuOTIpIiBkPSJNNDkzIC0xOEw0ODMgLTEwTDQ4NSAtMTdMNDc2IC0xMkw0NzQgLTE5QzQ1MSAtMTYgNDM1IC0yMiA0MDYgLTIyQzM1MiAtMjIgMjkzIC02IDI2MCAyOUwyNTQgMzVMMjU2IDM2TDI0OSA0MkwyNTEgNDJMMjQ2IDQ5QzIzNSA3MCAyMzggODkgMjU3IDEwNUMyODAgMTI3IDMzMCAxMzUgMzY2IDE1MUMzOTUgMTY0IDQxNCAxNzcgNDA4IDE5NEM0MDAgMjE5IDM0OSAyMzQgMzA1IDIyOEMyNzMgMjI0IDI0MCAyMDcgMjE0IDE4MUwyMjEgMjAyTDIxNyAxOTdDMjI3IDIyMSAyNDMgMjQyIDI3MSAyNTVDMzE4IDI3NSAzODEgMjY3IDQyMyAyNDFDNDU4IDIxOSA0NzYgMTg3IDQ2MiAxNTVDNDQ4IDEyMyA0MDkgMTA3IDM2OCA5M0MzMjYgNzkgMjg3IDcxIDI4NyA1NEMyODcgMzQgMzQwIDE1IDM4MyAxOEM0MDYgMjAgNDI5IDI2IDQ0OCAzN0w0MzMgNjJDNDQ1IDU1IDQ1MyA0OCA0NjAgMzlMNDU3IDQwQzQ3NSAyMCA0ODQgMyA0OTMgLTE4WiBNMjcyIDUwQzI5MCAyOCAzMTcgMTMgMzQ2IDdDMzE3IDE1IDI5MCAzMSAyNzIgNTBaIE0yODQgMzJDMzA0IDE0IDMyNiA5IDM0MiA2QzMyNiAxMCAzMDQgMTYgMjg0IDMyWiBNMjcwIDkyQzMxMCAxMTEgMzUwIDExOCAzOTUgMTQ1QzM1MCAxMjEgMzEwIDExNCAyNzAgOTJaIE0yNzkgMTA0QzMxMiAxMTggMzQ4IDEyOCAzNzYgMTQwQzM0OCAxMzAgMzEyIDEyMCAyNzkgMTA0WiBNMzIwIDEyMUMzNDUgMTI5IDM3MCAxMzkgMzg4IDE1MEMzNzAgMTQwIDM0NSAxMzAgMzIwIDEyMVogTTI2MCAyMzZDMjk0IDI1MSAzNjMgMjQ4IDQwNyAyMjRDMzYzIDI1MyAyOTQgMjU1IDI2MCAyMzZaIE0yODIgMjUwQzMxNCAyNTggMzUyIDI1MyAzODIgMjQwQzM1MiAyNTUgMzE0IDI2MCAyODIgMjUwWiBNMzE2IDI1N0MzNTEgMjU3IDM4NiAyNDIgNDA1IDIyNkMzODYgMjQ0IDM1MSAyNTkgMzE2IDI1N1ogTTQ4MCAwQzQ3MyAxOCA0NjIgMzIgNDQ3IDQ1QzQ1NyAzMyA0NjggMTcgNDgwIDBaIiAvPgogIDwvZz4KPC9zdmc+"); }
+/* Font families only: application density, colors and user preferences stay local. */
+html:root, html[data-theme-family], html body, html[data-theme-family] body {
+  --font: var(--font-ui);
+  --ui-font: var(--font-ui);
+  --lm-font: var(--font-ui);
+  --font-sans: var(--font-ui);
+  --font-display: var(--font-ui);
+  --sans: var(--font-ui);
+  --mono: var(--font-mono);
+  --font-family: var(--font-ui);
+  --font-family-base: var(--font-ui);
+  --bs-body-font-family: var(--font-ui);
+}
+html body { font-family: var(--font-ui); }
+/* The legacy theme layer sets body font-family !important. Scope its override. */
+html[data-theme-family] body { font-family: var(--font-ui) !important; }
+html body .v9-login-screen { font-family: var(--font-ui) !important; }
+html body :where(button, input, select, textarea) { font-family: var(--font-ui); }
+html body :where(code, pre, kbd, samp, .code, .mono, .monospace, textarea.code) {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+}
+html body .empty-state-formats, html body .kbd-key, html body .code-input,
+html body .tm-hit-rate .tm-hit-value { font-family: var(--font-mono); }
+html body :where(.assistant-output, .translation-text, .segment-source, .segment-target, .seg-src, .seg-tgt, #src-editor, #tgt-editor, #source-editor, #target-editor, #note-editor) {
+  font-family: var(--font-reading);
+}
+html body .form-grid textarea[name="steps"] { font-family: var(--font-mono); }
+html body .hs-brand-logo {
+  display: inline-block;
+  width: 44px;
+  height: 30px;
+  min-width: 44px;
+  flex: 0 0 auto;
+  vertical-align: middle;
+  background: transparent var(--hs-logo-image) center / contain no-repeat;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  line-height: 1;
+}
+html body .hs-brand-logo.hs-brand-small { width: 32px; min-width: 32px; height: 26px; }
+html body .hs-brand-logo.hs-brand-large { width: 72px; min-width: 72px; height: 48px; }
+html body .hs-brand-logo.hs-brand-mobile { display: none; }
+@media (max-width: 760px) {
+  html body .hs-brand-logo.hs-brand-mobile { display: inline-block; }
+}
+html body .hs-brand-heading { display: inline-flex; align-items: center; gap: 8px; }
+html body .hs-brand-logo::before, html body .hs-brand-logo::after { content: none; }
+html body .topbar-lg .t-lg.hs-brand-heading::before { content: none; }
+@media (forced-colors: active) {
+  html body .hs-brand-logo { forced-color-adjust: none; background-color: white; }
+}
+
+</style>
+<!-- /HS BRAND -->
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="hs-brand-logo" role="img" aria-label="HS"></span><div><strong>Translation Errors</strong><small>互联网翻译错误案例库</small></div></div>
+    <nav aria-label="主要导航">
+      <button data-view="overview" class="active">概览<span>01</span></button>
+      <button data-view="cases">案例库<span>02</span></button>
+      <button data-view="articles">来源与线索<span>03</span></button>
+      <button data-view="plans">采集计划<span>04</span></button>
+      <button data-view="runs">运行记录<span>05</span></button>
+      <button data-view="settings">提取模型<span>06</span></button>
+      <button data-view="knowledge">知识整理<span>07</span></button>
+    </nav>
+    <div class="sidebar-foot"><span class="local-dot"></span>本机存储 · 单用户<br><small id="version">正在连接…</small></div>
+  </aside>
+  <main>
+    <header class="page-header"><div><p class="eyebrow">TRANSLATION ERROR OBSERVATORY</p><h1 id="page-title">概览</h1></div><div class="header-actions"><span id="worker-state" class="muted"></span><button id="open-jump" type="button" title="快捷指令与视图跳转（Ctrl+K）">快捷跳转 <kbd>Ctrl+K</kbd></button><button id="refresh">刷新</button><button id="new-plan" data-mode="rules" class="primary">＋ 新建采集计划</button></div></header>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <div id="content" aria-busy="true"><div class="empty">正在连接本地工作台…</div></div>
+  </main>
+  <dialog id="editor"><div class="dialog-header"><h2 id="editor-title"></h2><button type="button" data-close="editor" aria-label="关闭">关闭</button></div><div id="editor-body"></div></dialog>
+  <dialog id="article-dialog"><div class="dialog-header"><h2>来源正文与人工补录</h2><button type="button" data-close="article-dialog" aria-label="关闭来源">关闭</button></div><div id="article-body"></div></dialog>
+  <dialog id="quick-jump"><div class="dialog-header"><h2>快捷跳转与操作</h2><button type="button" data-close="quick-jump" aria-label="关闭快捷跳转">关闭</button></div><div id="quick-jump-body"></div></dialog>
+</body>
+</html>

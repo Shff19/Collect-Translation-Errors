@@ -1,0 +1,329 @@
+"""Read research workbooks as unverified knowledge, without opening source paths.
+
+The two supported tables have different evidence meanings. In particular,
+constructed challenge examples and language patterns are not model observations.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import re
+import zipfile
+from collections import Counter
+from datetime import date, datetime
+
+from .schema import public_url
+
+
+MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_EXPANDED_BYTES = 80 * 1024 * 1024
+MAX_ROWS = 20000
+MAX_COLUMNS = 64
+MAX_ARCHIVE_ENTRIES = 2000
+MAX_CELL_CHARS = 32768
+
+LIVE_HEADERS = (
+    "案例编号", "源语言", "目标语言", "语种对", "错误类型（一级）", "错误类型（二级）",
+    "行业领域", "原文（Source）", "错误译文（MT输出）", "正确译法/建议（Reference）",
+    "错误说明（含机制与影响）", "涉及模型名称与版本", "参考来源（标题+年份）",
+    "参考链接（URL）", "记录日期", "出现频率", "严重程度", "引用性质",
+)
+DETAIL_HEADERS = (
+    "编号", "日期", "语对", "行业 / 场景", "模型 / 系统", "错误类型（一级）",
+    "错误类型（二级）", "严重程度", "原文", "错误译文", "正确译文 / 期望",
+    "问题说明", "来源类型", "来源标题", "来源链接",
+)
+
+_LANGUAGES = {
+    "中": "zh", "中文": "zh", "汉语": "zh", "英": "en", "英语": "en",
+    "日": "ja", "日语": "ja", "韩": "ko", "韩语": "ko", "德": "de", "德语": "de",
+    "法": "fr", "法语": "fr", "西": "es", "西班牙语": "es", "俄": "ru", "俄语": "ru",
+    "意": "it", "意大利语": "it", "阿": "ar", "阿拉伯语": "ar", "土": "tr", "土耳其语": "tr",
+    "葡": "pt", "葡萄牙语": "pt", "泰": "th", "泰语": "th", "越": "vi", "越南语": "vi",
+    "斯": "sw", "斯瓦希里语": "sw", "瑞典语": "sv", "波兰语": "pl", "印地语": "hi",
+    "孟加拉语": "bn", "印度尼西亚语": "id", "印尼语": "id", "马拉地语": "mr",
+    "卡纳达语": "kn", "拉丁语": "la", "普什图语": "ps", "南非荷兰语": "af",
+    "希伯来语": "he", "波斯语": "fa", "毛利语": "mi", "威尔士语": "cy",
+    "荷兰语": "nl", "挪威语": "no", "丹麦语": "da", "芬兰语": "fi", "捷克语": "cs",
+    "乌克兰语": "uk", "希腊语": "el", "罗马尼亚语": "ro", "匈牙利语": "hu",
+    "泰米尔语": "ta", "泰卢固语": "te", "乌尔都语": "ur", "马来语": "ms",
+    "菲律宾语": "fil", "他加禄语": "tl", "缅甸语": "my", "高棉语": "km", "老挝语": "lo",
+}
+_CODE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\Z")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _filename(filename):
+    name = str(filename).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not name or len(name) > 250 or _CONTROL.search(name):
+        raise ValueError("文件名无效。")
+    return name
+
+
+def _content(content, filename):
+    if not isinstance(content, bytes):
+        raise ValueError("导入内容必须是文件字节。")
+    if not content or len(content) > MAX_FILE_BYTES:
+        raise ValueError("文件不能为空，且不能超过 20 MiB。")
+    return _filename(filename), hashlib.sha256(content).hexdigest()
+
+
+def _text(value):
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.isoformat(timespec="seconds")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, bool):
+        raise ValueError("数据列不能使用布尔值。")
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    value = str(value).strip()
+    if len(value) > MAX_CELL_CHARS or _CONTROL.search(value):
+        raise ValueError("单元格过长或含无效控制字符。")
+    if value.startswith("="):
+        raise ValueError("数据行含公式；请提供原始文本值。")
+    return value
+
+
+def _header(value):
+    return re.sub(r"\s+", "", str(value or "")).replace("(", "（").replace(")", "）")
+
+
+def _detect_header(values):
+    names = [_header(value) for value in values]
+    for kind, headers in (("live", LIVE_HEADERS), ("detail", DETAIL_HEADERS)):
+        required = [_header(value) for value in headers]
+        if all(value in names for value in required):
+            if len(set(names) - {""}) != len([value for value in names if value]):
+                raise ValueError("表头含重复列名。")
+            return kind, {str(value).strip(): index for index, value in enumerate(values) if value is not None}
+    return None
+
+
+def _language(value):
+    # Parenthetic scope describes the original language label; it is preserved.
+    label = re.sub(r"[（(].*?[）)]", "", value).strip()
+    if label in _LANGUAGES:
+        return _LANGUAGES[label]
+    return label.lower() if _CODE.fullmatch(label) else "unknown"
+
+
+def _pair(original, source="", target=""):
+    parts = re.split(r"→|->|>", original)
+    if len(parts) == 2 and not any(char in original for char in ("/", "⇄", "↔", "双向")):
+        source_original = source or parts[0].strip()
+        target_original = target or parts[1].strip()
+        source_code, target_code = _language(source_original), _language(target_original)
+        if source_code != "unknown" and target_code != "unknown":
+            return source_code, target_code, source_code + ">" + target_code, source_original, target_original
+        return "unknown", "unknown", original, source_original, target_original
+    return "unknown", "unknown", original, source, target
+
+
+def _entry_type(kind, citation, model, source_text):
+    if kind == "live":
+        if "重构" in citation:
+            return "reconstructed"
+        if "统计" in citation:
+            return "statistical"
+        if any(word in citation for word in ("模式", "分类")):
+            return "pattern"
+        if "逐字引用" in citation:
+            return "reported"
+        raise ValueError("引用性质须明确逐字引用、类型重构、统计结论或模式/分类。")
+    if "模式" in citation:
+        return "pattern"
+    if any(word in citation for word in ("统计", "重构")):
+        return "statistical" if "统计" in citation else "reconstructed"
+    if "通用示例" in model or "示例" in citation:
+        return "reconstructed"
+    if re.fullmatch(r"(?:总体|整体|平均|综合)?(?:准确率|错误率|通过率|BLEU|COMET|TER)(?:统计)?", source_text, re.I):
+        return "statistical"
+    # A source's category is a citation claim, not proof of a model observation.
+    return "reported"
+
+
+def _item(kind, columns, values, filename, sheet, row, digest):
+    normalized_columns = {_header(key): index for key, index in columns.items()}
+
+    def get(label, optional=False):
+        index = normalized_columns.get(_header(label))
+        value = _text(values[index] if index is not None and index < len(values) else None)
+        if not optional and not value:
+            raise ValueError("缺少必填值：" + label)
+        return value
+
+    if kind == "live":
+        labels = {
+            "external_id": "案例编号", "original_pair": "语种对", "source_text": "原文（Source）",
+            "translated_text": "错误译文（MT输出）", "corrected_text": "正确译法/建议（Reference）",
+            "explanation": "错误说明（含机制与影响）", "error_l1": "错误类型（一级）",
+            "error_l2": "错误类型（二级）", "domain": "行业领域", "source_title": "参考来源（标题+年份）",
+            "source_url": "参考链接（URL）", "record_date": "记录日期", "frequency": "出现频率",
+            "severity_original": "严重程度", "citation_kind": "引用性质",
+        }
+        model = get("涉及模型名称与版本", optional=True)
+        source, target = get("源语言"), get("目标语言")
+        version, source_status = get("入库版本", optional=True), get("状态", optional=True)
+    else:
+        labels = {
+            "external_id": "编号", "original_pair": "语对", "source_text": "原文",
+            "translated_text": "错误译文", "corrected_text": "正确译文 / 期望", "explanation": "问题说明",
+            "error_l1": "错误类型（一级）", "error_l2": "错误类型（二级）", "domain": "行业 / 场景",
+            "source_title": "来源标题", "source_url": "来源链接", "record_date": "日期",
+            "severity_original": "严重程度", "citation_kind": "来源类型",
+        }
+        model = get("模型 / 系统", optional=True)
+        source, target, version, source_status = "", "", "", ""
+    result = {key: get(label) for key, label in labels.items()}
+    # Reject formulas in any populated column, including auxiliary columns.
+    for value in values:
+        _text(value)
+    result["source_url"] = public_url(result["source_url"])
+    source_code, target_code, pair, source_original, target_original = _pair(result["original_pair"], source, target)
+    result.update({
+        "source_lang": source_code, "target_lang": target_code, "pair": pair,
+        "source_language_original": source_original, "target_language_original": target_original,
+        "entry_type": _entry_type(kind, result["citation_kind"], model, result["source_text"]),
+        "model_reported": model or "未知", "prevention": "", "frequency": result.get("frequency", ""),
+        "intake_version": version, "source_status": source_status, "status": "pending",
+        "provenance": {"file": filename, "sheet": sheet, "row": row, "file_sha256": digest},
+    })
+    return result
+
+
+def _result(items, errors, sheets, ignored, scanned, filename, digest):
+    return {
+        "items": items, "errors": errors,
+        "summary": {
+            "file": filename, "file_sha256": digest, "rows": scanned, "accepted": len(items),
+            "rejected": len(errors), "sheets": sheets, "ignored_sheets": ignored,
+            "entry_types": dict(Counter(item["entry_type"] for item in items)),
+            "pairs": dict(Counter(item["pair"] for item in items)),
+            "source_statuses": dict(Counter(item["source_status"] or "未声明" for item in items)),
+        },
+    }
+
+
+def _check_archive(content):
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            entries = archive.infolist()
+            if len(entries) > MAX_ARCHIVE_ENTRIES or len({entry.filename for entry in entries}) != len(entries):
+                raise ValueError("工作簿压缩包文件项过多或重名。")
+            # Declared sizes are attacker-controlled; count the bytes actually inflated.
+            if sum(entry.file_size for entry in entries) > MAX_EXPANDED_BYTES:
+                raise ValueError("工作簿展开内容不能超过 80 MiB。")
+            expanded = 0
+            for entry in entries:
+                if entry.flag_bits & 1:
+                    raise ValueError("不支持加密工作簿。")
+                is_xml = entry.filename.lower().endswith(".xml")
+                with archive.open(entry) as stream:
+                    carry = b""
+                    while chunk := stream.read(65536):
+                        expanded += len(chunk)
+                        if expanded > MAX_EXPANDED_BYTES:
+                            raise ValueError("工作簿展开内容不能超过 80 MiB。")
+                        if not is_xml:
+                            continue
+                        data = (carry + chunk).upper()
+                        if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+                            raise ValueError("工作簿 XML 含不支持的实体声明。")
+                        carry = data[-32:]
+    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+        raise ValueError("无法读取工作簿压缩包。") from exc
+
+
+def parse_workbook(content: bytes, filename: str) -> dict:
+    """Parse only recognizable case tables; exclude templates and summaries."""
+    filename, digest = _content(content, filename)
+    _check_archive(content)
+    try:
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=False, keep_links=False)
+    except ImportError as exc:
+        raise ValueError("Excel 导入需要安装 openpyxl。") from exc
+    except Exception as exc:
+        raise ValueError("无法读取 XLSX 工作簿。") from exc
+    items, errors, sheets, ignored, scanned = [], [], [], [], 0
+    try:
+        for sheet in workbook.worksheets:
+            if "模板" in sheet.title:
+                ignored.append(sheet.title)
+                continue
+            found = None
+            for row_number, cells in enumerate(sheet.iter_rows(max_row=10, max_col=MAX_COLUMNS), 1):
+                found = _detect_header([cell.value for cell in cells])
+                if found:
+                    header_row = row_number
+                    break
+            if not found:
+                ignored.append(sheet.title)
+                continue
+            if (sheet.max_column or 0) > MAX_COLUMNS or (sheet.max_row or 0) > MAX_ROWS + header_row:
+                raise ValueError("明细工作表最多 20,000 条、64 列。")
+            kind, columns = found
+            sheets.append(sheet.title)
+            for row_number, cells in enumerate(sheet.iter_rows(min_row=header_row + 1, max_col=MAX_COLUMNS,
+                                                              max_row=MAX_ROWS + header_row + 1), header_row + 1):
+                values = [cell.value for cell in cells]
+                if not any(value not in (None, "") for value in values):
+                    continue
+                scanned += 1
+                if scanned > MAX_ROWS:
+                    raise ValueError("单次导入最多 20,000 条。")
+                try:
+                    if any(cell.data_type == "f" for cell in cells):
+                        raise ValueError("数据行含公式；请提供原始文本值。")
+                    items.append(_item(kind, columns, values, filename, sheet.title, row_number, digest))
+                except ValueError as exc:
+                    errors.append({"sheet": sheet.title, "row": row_number, "message": str(exc)})
+        if not sheets:
+            raise ValueError("没有识别到案例表；支持活库 18/20 列或错误明细 15 列表头。")
+    finally:
+        workbook.close()
+    return _result(items, errors, sheets, ignored, scanned, filename, digest)
+
+
+def parse_csv(content: bytes, filename: str) -> dict:
+    """Read UTF-8 CSV using either of the same original table headers."""
+    filename, digest = _content(content, filename)
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("CSV 必须使用 UTF-8 编码。") from exc
+    if _CONTROL.search(text):
+        raise ValueError("CSV 含无效控制字符。")
+    reader = csv.reader(io.StringIO(text), strict=True)
+    items, errors, scanned, found = [], [], 0, None
+    try:
+        for row_number, values in enumerate(reader, 1):
+            if len(values) > MAX_COLUMNS:
+                raise ValueError("CSV 最多 64 列。")
+            if not found:
+                found = _detect_header(values)
+                if not found:
+                    if row_number >= 10:
+                        break
+                    continue
+                kind, columns = found
+                continue
+            if not any(value.strip() for value in values):
+                continue
+            scanned += 1
+            if scanned > MAX_ROWS:
+                raise ValueError("单次导入最多 20,000 条。")
+            try:
+                items.append(_item(kind, columns, values, filename, "CSV", row_number, digest))
+            except ValueError as exc:
+                errors.append({"sheet": "CSV", "row": row_number, "message": str(exc)})
+    except csv.Error as exc:
+        raise ValueError("CSV 结构无效。") from exc
+    if not found:
+        raise ValueError("没有识别到 CSV 表头；支持活库 18/20 列或错误明细 15 列。")
+    return _result(items, errors, ["CSV"], [], scanned, filename, digest)

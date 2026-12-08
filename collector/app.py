@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+import base64
+import binascii
+import csv
+import io
+import json
+import os
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import Field
+
+from . import VERSION
+from .datasets import build_training, csv_export, research_jsonl, safe_csv_cell
+from .extract import grounded_case, probe_model_settings
+from .guard import LocalGuard
+from .jobs import Runner
+from .knowledge import Knowledge
+from .production import PRODUCTION_APPROVALS, checklist_package, production_record, strip_preview
+from .schema import CONTENT_TYPES, ERROR_TYPES, ORIGINS, STATUSES, CaseData, Contract, ModelSettings, Plan, Review
+from .secrets import protect, public_settings
+from .store import Conflict, Missing, Store, encode, public_run
+
+ROOT = Path(__file__).resolve().parent.parent
+CASE_FILTERS = ("q", "status", "source_lang", "target_lang", "region", "content_type", "translation_origin", "error_type",
+                "analysis_basis", "extraction_method", "plan_id", "start_date", "end_date", "run_id", "case_ids")
+KNOWLEDGE_FILTERS = ("q", "entry_type", "status", "pair", "domain", "taxonomy_code")
+KNOWLEDGE_RULE_FILTERS = ("q", "status", "pair", "taxonomy_code")
+STATIC_ASSETS = ("app.js", "style.css", "knowledge.js", "common.js")
+# Batch selection scope: up to 200 ids of 32 hex characters plus separators.
+CASE_IDS_LIMIT = 200 * 33
+
+
+class KnowledgeUpload(Contract):
+    filename: str = Field(min_length=1, max_length=200)
+    content_base64: str = Field(min_length=1, max_length=28 * 1024 * 1024)
+
+
+class KnowledgeReview(Contract):
+    version: int = Field(ge=1)
+    status: str = Field(max_length=30)
+    reviewer: str = Field(min_length=1, max_length=100)
+    review_note: str = Field(min_length=1, max_length=4000)
+    taxonomy_code: str = Field(default="", max_length=100)
+    prevention: str | None = Field(default=None, max_length=6000)
+
+
+class KnowledgeSettings(Contract):
+    enabled: bool = False
+    interval_minutes: int = Field(default=60, ge=15, le=525600)
+    pair_target: int = Field(default=100, ge=1, le=100000)
+
+
+class CoveragePlan(Contract):
+    pair: str = Field(min_length=1, max_length=100)
+    use_llm: bool = False
+
+
+class SourcePlan(Contract):
+    use_llm: bool = False
+
+
+class ProductionPreviewRequest(Contract):
+    text: str = Field(default="", max_length=20000)
+    names: list[str] = Field(default_factory=list, max_length=100)
+
+
+class ProductionCommitRequest(Contract):
+    preview: dict
+    confirmed: bool = False
+    languagePair: str = Field(default="", max_length=40)
+    names: list[str] = Field(default_factory=list, max_length=100)
+
+
+class ProductionReviewRequest(Contract):
+    version: int = Field(default=1, ge=1)
+    approval: str = Field(min_length=1, max_length=20)
+    reviewer: str = Field(min_length=1, max_length=100)
+    review_note: str = Field(default="", max_length=2000)
+    language_pair: str | None = Field(default=None, max_length=40)
+
+
+def query_params(request, names, limits=None):
+    """Allowlisted, length-capped query parameters; unknown keys are ignored."""
+    limits = limits or {}
+    return {key: request.query_params.get(key, "")[:limits.get(key, 500)] for key in names}
+
+
+def create_app(directory=None, testing=False):
+    store = Store(directory or os.environ.get("TRANSLATION_ERRORS_DATA", ROOT / "data"))
+    runner, token = Runner(store), secrets.token_urlsafe(32)
+    knowledge = Knowledge(store)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        if not testing:
+            runner.start()
+        yield
+        runner.close()
+
+    app = FastAPI(title="Translation Errors", version=VERSION, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.store, app.state.runner, app.state.knowledge = store, runner, knowledge
+    app.add_middleware(LocalGuard, token=token, testing=testing)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        # FastAPI's default error includes submitted input (possibly an API key).
+        fields = [".".join(str(part) for part in error["loc"][1:] if part != "__root__") or "表单" for error in exc.errors()]
+        return JSONResponse({"detail": "填写内容无效，请检查字段和范围：" + "、".join(fields or ["表单"])}, 422)
+
+    @app.exception_handler(ValueError)
+    async def value_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, 409 if isinstance(exc, Conflict) else 404 if isinstance(exc, Missing) else 400)
+
+    _status_routes(app, store, token)
+    _collection_routes(app, store, runner, knowledge)
+    _knowledge_routes(app, store, knowledge)
+    _export_routes(app, store)
+    _static_routes(app)
+    return app
+
+
+def _status_routes(app, store, token):
+    @app.get("/api/health")
+    def health():
+        return {"app": "Translation Errors", "version": VERSION, "ok": True, "instance": store.instance_id()}
+
+    @app.get("/api/health/verify")
+    def health_verify():
+        return store.verify_health()
+
+    @app.get("/api/bootstrap")
+    def bootstrap():
+        return {"token": token, "version": VERSION, "content_types": CONTENT_TYPES, "error_types": ERROR_TYPES,
+                "origins": ORIGINS, "statuses": STATUSES, "production_approvals": PRODUCTION_APPROVALS,
+                "default_plan": Plan().model_dump(mode="json"),
+                "settings": public_settings(store.setting())}
+
+    @app.get("/api/dashboard")
+    def dashboard(logs: bool = True):
+        with store.connect() as conn:
+            return {"stats": store.stats(conn), "plans": store.all("plan", conn), "runs": store.recent_runs(conn, include_logs=logs)}
+
+    @app.post("/api/shutdown")
+    def shutdown():
+        callback = getattr(app.state, "shutdown", None)
+        if callback is None:
+            raise ValueError("请关闭启动窗口以停止此实例。")
+        callback()
+        return {"ok": True}
+
+
+def _collection_routes(app, store, runner, knowledge):
+    @app.post("/api/plans")
+    def add_plan(body: Plan):
+        return store.save_plan(body)
+
+    @app.put("/api/plans/{identifier}")
+    def edit_plan(identifier: str, body: Plan):
+        return store.save_plan(body, identifier)
+
+    @app.post("/api/plans/{identifier}/run")
+    def start_run(identifier: str):
+        return public_run(store.enqueue(identifier))
+
+    @app.post("/api/runs/{identifier}/cancel")
+    def cancel_run(identifier: str):
+        record = store.cancel_run(identifier)
+        if record["cancel_requested"]:
+            runner.request_cancel(identifier)
+        return public_run(record)
+
+    @app.get("/api/settings")
+    def settings():
+        return public_settings(store.setting())
+
+    def _same_origin(url_a: str, url_b: str) -> bool:
+        a, b = urlsplit((url_a or "").strip()), urlsplit((url_b or "").strip())
+        return (a.scheme.lower(), (a.hostname or "").lower(), a.port) == (b.scheme.lower(), (b.hostname or "").lower(), b.port)
+
+    @app.put("/api/settings")
+    def save_settings(body: ModelSettings):
+        def merge(old):
+            saved = body.model_dump(exclude={"api_key", "clear_key"})
+            if body.clear_key:
+                saved["secret"] = ""
+            elif body.api_key:
+                saved["secret"] = protect(body.api_key)
+            elif old.get("secret") and old.get("base_url") and body.base_url and not _same_origin(old.get("base_url"), body.base_url):
+                raise ValueError("更换模型接口主机时不会复用原主机的 API Key，请重新填写新密钥或勾选清除密钥。")
+            else:
+                saved["secret"] = old.get("secret", "")
+            return saved
+        # Read and write in one transaction so two saves cannot drop each other's secret.
+        return public_settings(store.update_setting(merge))
+
+    @app.post("/api/settings/test")
+    def test_settings(body: ModelSettings | None = None):
+        stored = store.setting()
+        if body is None:
+            effective = stored
+        else:
+            candidate = body.model_dump(exclude={"api_key", "clear_key"})
+            if body.clear_key:
+                candidate["secret"] = ""
+            elif body.api_key:
+                candidate["secret"] = protect(body.api_key)
+            elif stored.get("secret") and stored.get("base_url") and body.base_url and not _same_origin(stored.get("base_url"), body.base_url):
+                raise ValueError("测试新模型接口主机时不会转发已保存的旧 API Key，请填写新密钥或改用环境变量。")
+            else:
+                candidate["secret"] = stored.get("secret", "")
+            effective = candidate
+        return probe_model_settings(effective, runner.model_extract)
+
+    @app.get("/api/cases")
+    def cases(request: Request, page: int = Query(1, ge=1), page_size: int = Query(40, ge=1, le=100)):
+        params = query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT})
+        # Sort is a list view option; exports keep the stable creation order.
+        params["sort"] = request.query_params.get("sort", "")[:20]
+        return store.query_cases(params, page, page_size)
+
+    @app.get("/api/cases/{identifier}")
+    def case_detail(identifier: str):
+        case = store.get("case", identifier)
+        with store.connect() as conn:
+            history = [json.loads(row[0]) for row in conn.execute("SELECT body FROM records WHERE kind='revision' AND json_extract(body,'$.case_id')=? ORDER BY created DESC,rowid DESC LIMIT 30", [identifier])]
+        return {"case": case, "history": history}
+
+    @app.put("/api/cases/{identifier}")
+    def edit_case(identifier: str, body: Review):
+        case = store.get("case", identifier)
+        # Human review cannot silently turn an unsupported pair into sourced facts.
+        # Rejecting a case asserts nothing new, so it needs no grounding.
+        if body.status != "rejected":
+            _require_grounded_review(case, body, store)
+        saved = store.review_case(identifier, body)
+        knowledge.organize()
+        return saved
+
+    @app.get("/api/articles")
+    def articles(page: int = Query(1, ge=1), status: str = "", plan_id: str = "", run_id: str = ""):
+        return store.article_list(page, status, plan_id, run_id)
+
+    @app.get("/api/articles/{identifier}")
+    def article_detail(identifier: str):
+        return store.get("article", identifier)
+
+    @app.get("/api/production")
+    def production_list(approval: str = "", language_pair: str = ""):
+        rows = store.production_instances()
+        counts = {"total": len(rows), "pending": 0, "approved": 0, "archived": 0}
+        for item in rows:
+            key = item.get("approval", "pending")
+            if key in counts:
+                counts[key] += 1
+        filtered = [
+            item for item in rows
+            if (not approval or item.get("approval", "pending") == approval)
+            and (not language_pair or str(item.get("language_pair") or "").lower() == language_pair.strip().lower())
+        ]
+        return {"items": filtered, "counts": counts}
+
+    @app.post("/api/production/preview")
+    def production_preview(body: ProductionPreviewRequest):
+        return strip_preview(body.text, body.names)
+
+    @app.post("/api/production/commit")
+    def production_commit(body: ProductionCommitRequest):
+        saved = production_record(body.preview, confirmed=body.confirmed, language_pair=body.languagePair, names=body.names)
+        return store.save_production(saved)
+
+    @app.put("/api/production/{identifier}")
+    def production_review(identifier: str, body: ProductionReviewRequest):
+        return store.review_production(
+            identifier,
+            version=body.version,
+            approval=body.approval,
+            reviewer=body.reviewer,
+            review_note=body.review_note,
+            language_pair=body.language_pair,
+        )
+
+    @app.get("/api/production/checklist")
+    def production_checklist(only_approved: bool = False, language_pair: str = ""):
+        payload = checklist_package(store.production_instances(), only_approved=only_approved, language_pair=language_pair)
+        return Response(json.dumps(payload, ensure_ascii=False, indent=2).encode(), media_type="application/json",
+                        headers={"Content-Disposition": 'attachment; filename="production-checklist.json"'})
+
+    @app.post("/api/articles/{identifier}/cases")
+    def add_manual_case(identifier: str, body: CaseData):
+        article = store.get("article", identifier)
+        case = grounded_case(body.model_dump(), article["text"], "manual")
+        saved, inserted = store.ingest_case(case, article, article["plan_id"])
+        # Update only the status note; a concurrent run may have changed other fields.
+        store.update_article(identifier, status="collected", note="已人工补录案例。")
+        knowledge.organize()
+        return {"case": saved, "inserted": inserted}
+
+
+def _require_grounded_review(case, body, store):
+    raw = body.model_dump(include=CaseData.model_fields.keys())
+    valid = False
+    pair_supported = False
+    for evidence in case["evidence"]:
+        article = store.get("article", evidence["article_id"])
+        try:
+            grounded = grounded_case(raw, article["text"], "manual")
+        except ValueError:
+            continue
+        pair_supported = True
+        # A later source may contain the full attribution or analysis. Require
+        # one complete source rather than mixing unsupported partial quotes.
+        if any(grounded[key] != raw[key] for key in
+               ("translation_origin", "tool_name", "model_name", "attribution_quote", "analysis_quote")):
+            continue
+        valid = True
+        break
+    if not valid:
+        if pair_supported:
+            raise ValueError("归属或分析引文缺少正文依据，请留空未知字段或补充来源证据。")
+        raise ValueError("原文、错误译文及引文必须能在某个来源正文中定位。")
+
+
+def _knowledge_routes(app, store, knowledge):
+    @app.get("/api/knowledge/dashboard")
+    def knowledge_dashboard():
+        return knowledge.dashboard()
+
+    @app.get("/api/knowledge/items")
+    def knowledge_items(request: Request, page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=100)):
+        return knowledge.query(query_params(request, KNOWLEDGE_FILTERS), page, page_size)
+
+    @app.get("/api/knowledge/items/{identifier}")
+    def knowledge_item(identifier: str):
+        return store.get("knowledge_item", identifier)
+
+    @app.put("/api/knowledge/items/{identifier}")
+    def review_knowledge(identifier: str, body: KnowledgeReview):
+        return knowledge.review("knowledge_item", identifier, **body.model_dump())
+
+    @app.get("/api/knowledge/rules")
+    def knowledge_rules():
+        return {"items": store.all("knowledge_rule")}
+
+    @app.get("/api/knowledge/rules/export.{format}")
+    def knowledge_rules_export(format: str, request: Request):
+        rows = knowledge.query_rules(query_params(request, KNOWLEDGE_RULE_FILTERS))
+        if format in ("checklist", "json"):
+            payload = knowledge.rules_checklist_package(rows)
+            data = json.dumps(payload, ensure_ascii=False, indent=2)
+            media, filename = "application/json", "translation-knowledge-checklist.json"
+        elif format == "jsonl":
+            data = "\n".join(encode(row) for row in rows) + ("\n" if rows else "")
+            media, filename = "application/x-ndjson", "translation-knowledge-rules.jsonl"
+        elif format == "csv":
+            data = _knowledge_rules_csv(rows)
+            media, filename = "text/csv", "translation-knowledge-rules.csv"
+        else:
+            raise Missing("规则导出格式不存在。")
+        return Response(data.encode("utf-8"), media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+    @app.get("/api/knowledge/rules/{identifier}")
+    def knowledge_rule(identifier: str):
+        return store.get("knowledge_rule", identifier)
+
+    @app.put("/api/knowledge/rules/{identifier}")
+    def review_rule(identifier: str, body: KnowledgeReview):
+        return knowledge.review("knowledge_rule", identifier, **body.model_dump())
+
+    @app.put("/api/knowledge/settings")
+    def knowledge_settings(body: KnowledgeSettings):
+        return knowledge.save_settings(**body.model_dump())
+
+    @app.post("/api/knowledge/organize")
+    def organize_knowledge():
+        return knowledge.organize()
+
+    @app.post("/api/knowledge/coverage-plan")
+    def knowledge_coverage(body: CoveragePlan):
+        return knowledge.coverage_plan(**body.model_dump())
+
+    @app.post("/api/knowledge/source-plan")
+    def knowledge_source_plan(body: SourcePlan):
+        return knowledge.source_plan(**body.model_dump())
+
+    @app.post("/api/knowledge/import/preview")
+    def preview_import(body: KnowledgeUpload):
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("文件编码无效，请重新选择文件。") from exc
+        return knowledge.preview(content, body.filename)
+
+    @app.post("/api/knowledge/import/{identifier}/commit")
+    def commit_import(identifier: str):
+        return knowledge.commit(identifier)
+
+    @app.get("/api/knowledge/export.{format}")
+    def knowledge_export(format: str, request: Request):
+        rows = knowledge.query(query_params(request, KNOWLEDGE_FILTERS), all_rows=True)["items"]
+        if format == "jsonl":
+            data = "\n".join(encode(row) for row in rows) + ("\n" if rows else "")
+            media = "application/x-ndjson"
+        elif format == "csv":
+            data, media = _knowledge_csv(rows), "text/csv"
+        else:
+            raise Missing("知识导出格式不存在。")
+        return Response(data.encode("utf-8"), media_type=media, headers={"Content-Disposition": f'attachment; filename="translation-knowledge.{format}"'})
+
+
+def _knowledge_csv(rows):
+    fields = ["id", "pair", "entry_type", "status", "domain", "dimension", "taxonomy_code", "error_l1", "error_l2",
+              "source_text", "translated_text", "corrected_text", "explanation", "prevention", "model_reported", "citation_kind",
+              "source_title", "source_url", "severity_original", "frequency", "intake_version", "sources"]
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(fields)
+    for row in rows:
+        values = [encode(row.get(f, [])) if f == "sources" else str(row.get(f, "")) for f in fields]
+        writer.writerow([safe_csv_cell(value) for value in values])
+    return "\ufeff" + stream.getvalue()
+
+
+def _knowledge_rules_csv(rows):
+    fields = ["id", "status", "pair", "domain", "dimension", "taxonomy_code", "label",
+              "check", "limitations", "support_total", "support_reviewed", "reported_total", "reconstructed_total", "sources"]
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(fields)
+    for row in rows:
+        scope = row.get("scope") or {}
+        mapped = {**row, "pair": scope.get("pair", ""), "domain": scope.get("domain", ""), "sources": encode(row.get("sources", []))}
+        writer.writerow([safe_csv_cell(mapped.get(f, "")) for f in fields])
+    return "\ufeff" + stream.getvalue()
+
+
+def _export_routes(app, store):
+    @app.get("/api/export/{kind}")
+    def export(kind: str, request: Request):
+        selected = store.query_cases(query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT}), all_rows=True)["items"]
+        if kind == "jsonl":
+            data, name, media = research_jsonl(selected), "translation-errors.jsonl", "application/x-ndjson"
+        elif kind == "csv":
+            data, name, media = csv_export(selected), "translation-errors.csv", "text/csv"
+        elif kind == "training":
+            data, name, media = build_training(selected, store.all("case")), "translation-errors-training.zip", "application/zip"
+        else:
+            raise Missing("导出类型不存在。")
+        return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+def _static_routes(app):
+    @app.api_route("/", methods=["GET", "HEAD"])
+    def index():
+        return FileResponse(ROOT / "web" / "index.html")
+
+    @app.api_route("/assets/{name}", methods=["GET", "HEAD"])
+    def asset(name: str):
+        if name not in STATIC_ASSETS:
+            raise Missing("资源不存在。")
+        return FileResponse(ROOT / "web" / name)
