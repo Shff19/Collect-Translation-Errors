@@ -119,6 +119,7 @@ if (typeof document !== "undefined") {
     selected:new Set(), pageIds:[], caseTotal:0, exporting:false, activeRuns:new Set(), doneNotified:new Set(),
     productionPreview:null, productionNames:[], productionItems:null};
   let refreshController = null;
+  let editorEditRevision = 0, productionRevision = 0;
   // Last markup written to #content; lets the periodic poll skip identical re-renders.
   let renderedView = "", renderedHtml = null;
   const viewNames = {overview:"概览", cases:"案例库", articles:"来源与线索", plans:"采集计划", runs:"运行记录", settings:"提取模型", knowledge:"知识整理"};
@@ -187,6 +188,25 @@ if (typeof document !== "undefined") {
     defaultReviewer,
     rememberReviewer,
     isKnowledgeView: () => state.view === "knowledge",
+    trackEditor(element) {
+      const owner = detailSerial, revision = editorEditRevision, submitted = element.dataset.editRevision;
+      return saved => {
+        if (owner !== detailSerial || !$("#editor").open || element.isConnected === false) return "replaced";
+        if (submitted === element.dataset.editRevision) delete element.dataset.editRevision;
+        if (revision === editorEditRevision && !document.querySelectorAll("#editor form[data-edit-revision]").length) return "current";
+        // Both the engineering and approval forms refer to the same rule version.
+        if (saved?.version && saved.id === element.dataset.id) {
+          element.dataset.version = String(saved.version);
+          for (const sibling of document.querySelectorAll("#editor form[data-version]")) {
+            if (sibling.dataset.id !== saved.id) continue;
+            sibling.dataset.version = String(saved.version);
+            if (sibling.id === "knowledge-rule-review" && !sibling.dataset.editRevision) sibling.elements.status.value = saved.status;
+          }
+        }
+        state.editorDirty = true;
+        return "edited";
+      };
+    },
     openEditor(title, html) {
       if (!discardDraft("editor")) return false;
       detailSerial++;
@@ -194,7 +214,7 @@ if (typeof document !== "undefined") {
       $("#editor-title").textContent = title; $("#editor-body").innerHTML = html;
       $("#editor").showModal(); return true;
     },
-    closeEditor() { if (typeof TEKnowledge !== "undefined") TEKnowledge.cancelDetails(); state.editorDirty = false; $("#editor").close(); }
+    closeEditor() { if (typeof TEKnowledge !== "undefined") TEKnowledge.cancelDetails(); $("#editor").close(); state.editorDirty = false; }
   };
   function dialogError(form, message) {
     let box = form.querySelector(".dialog-error");
@@ -341,7 +361,7 @@ if (typeof document !== "undefined") {
         }
         html = renderArticles(data);
       } else if (view === "knowledge" && typeof TEKnowledge !== "undefined") {
-        html = await TEKnowledge.renderView(api, controller.signal);
+        html = await TEKnowledge.renderView(api, controller.signal, options.keepKnowledgeDetail);
       } else if (view === "settings") {
         const settings = await read("/api/settings");
         if (serial !== state.serial) return;
@@ -353,6 +373,7 @@ if (typeof document !== "undefined") {
       // A background poll that would produce identical markup leaves the DOM alone,
       // so scroll position and focus survive the 7-second tick.
       if (!(options.poll && view === renderedView && html === renderedHtml)) {
+        if (renderedView === "cases") invalidateProductionPreview();
         $("#content").innerHTML = html;
         renderedView = view; renderedHtml = html;
       }
@@ -711,20 +732,35 @@ if (typeof document !== "undefined") {
       } else if (button.dataset.action === "reset-filters") { if (discardFilterDraft()) { state.filters = {}; state.casePage = 1; await refresh(); } }
       else if (button.dataset.action === "reset-articles") { state.articleStatus = ""; state.articlePlan = ""; state.articleRun = ""; state.articlePage = 1; await refresh(); }
       else if (button.dataset.action === "production-preview") {
+        const revision = invalidateProductionPreview();
         const names = ($("#production-names").value || "").split(/\r?\n/).map(item => item.trim()).filter(Boolean);
-        state.productionNames = names;
-        state.productionPreview = await api("/api/production/preview", "POST", {text: $("#production-text").value, names});
-        const summary = redactionSummary(state.productionPreview.redactions);
         const box = $("#production-preview");
-        box.hidden = false;
-        box.textContent = state.productionPreview.text + (state.productionPreview.redactions.length ? `\n\n已遮住 ${state.productionPreview.redactions.length} 处（${summary}）。` : "\n\n未检出需遮蔽的密钥、邮箱、路径或指定客户名；请人工复核确认不含敏感信息。");
+        box.hidden = false; box.textContent = "正在生成脱敏预览…";
+        let preview;
+        try {
+          preview = await api("/api/production/preview", "POST", {text: $("#production-text").value, names});
+        } catch (error) {
+          if (revision !== productionRevision || box.isConnected === false) return;
+          box.textContent = error.message;
+          throw error;
+        }
+        if (revision !== productionRevision || box.isConnected === false) return;
+        state.productionNames = names;
+        state.productionPreview = preview;
+        const summary = redactionSummary(preview.redactions);
+        box.textContent = preview.text + (preview.redactions.length ? `\n\n已遮住 ${preview.redactions.length} 处（${summary}）。` : "\n\n未检出需遮蔽的密钥、邮箱、路径或指定客户名；请人工复核确认不含敏感信息。");
         notice("这是脱敏预览，尚未写入。");
       }
       else if (button.dataset.action === "production-commit") {
         if (!state.productionPreview) throw new Error("请先预览脱敏（修改正文或客户名后需重新预览）。");
+        const revision = productionRevision;
+        button.disabled = true;
         const languagePair = ($("#production-pair")?.value || "").trim();
         await api("/api/production/commit", "POST", {preview: state.productionPreview, confirmed: true, languagePair, names: state.productionNames});
-        state.productionPreview = null;
+        if (revision !== productionRevision || languagePair !== ($("#production-pair")?.value || "").trim()) {
+          notice("已写入上次确认的脱敏预览。当前编辑的内容已保留。"); return;
+        }
+        invalidateProductionPreview();
         if ($("#production-text")) $("#production-text").value = "";
         const box = $("#production-preview"); if (box) { box.textContent = ""; box.hidden = true; }
         if (state.productionItems) await loadProductionList();
@@ -854,6 +890,11 @@ if (typeof document !== "undefined") {
       }
     });
   });
+  function invalidateProductionPreview() {
+    state.productionPreview = null;
+    state.productionNames = [];
+    return ++productionRevision;
+  }
   function changed(event) {
     const target = event.target;
     if (target?.id === "quick-jump-input") {
@@ -861,11 +902,9 @@ if (typeof document !== "undefined") {
       return;
     }
     if (target?.id === "production-text" || target?.id === "production-names") {
-      if (state.productionPreview) {
-        state.productionPreview = null;
-        const box = $("#production-preview");
-        if (box) { box.hidden = false; box.textContent = "输入已修改，旧脱敏预览已失效；请重新点击“预览脱敏”后再写入。"; }
-      }
+      invalidateProductionPreview();
+      const box = $("#production-preview");
+      if (box && !box.hidden) box.textContent = "输入已修改，请重新点击“预览脱敏”后再写入。";
       return;
     }
     if (target.dataset && target.dataset.selectCase) {
@@ -889,7 +928,18 @@ if (typeof document !== "undefined") {
       refresh();
       return;
     }
-    if (["case-form","plan-form","knowledge-review","knowledge-rule-review","knowledge-settings","knowledge-import","production-review-form"].includes(form.id)) { state.editorDirty = true; if (form.id === "case-form") updateReadiness(form); }
+    if (["case-form","plan-form","knowledge-review","knowledge-rule-review","knowledge-rule-spec","knowledge-observed",
+         "knowledge-settings","knowledge-import","knowledge-gap-plan","production-review-form"].includes(form.id)) {
+      // Closing a dialog can deliver the focused control's deferred change event.
+      if (!$("#editor").open || form.isConnected === false) return;
+      state.editorDirty = true;
+      form.dataset.editRevision = String(++editorEditRevision);
+      if (form.id === "case-form") updateReadiness(form);
+      if (form.id === "knowledge-rule-spec") {
+        const result = form.querySelector("#rule-dry-run-result");
+        if (result) result.textContent = "";
+      }
+    }
     if (form.id === "manual-case") state.articleDirty = true;
     if (form.id === "case-filters") {
       const draft = Object.fromEntries(new FormData(form));

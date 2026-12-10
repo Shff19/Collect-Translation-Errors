@@ -6,10 +6,13 @@ const path = require("node:path");
 const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname,"../web/knowledge.js"),"utf8");
 const commonSource = fs.readFileSync(path.join(__dirname,"../web/common.js"),"utf8");
+const knowledgeDashboard = "/api/knowledge/dashboard?compact=true";
+const knowledgeRules = "/api/knowledge/rules?compact=true";
 
 class FormDataStub {
   constructor(form) { this.fields = form.fields || {}; }
   get(name) { return this.fields[name] ?? null; }
+  getAll(name) { return [].concat(this.fields[name] ?? []); }
   has(name) { return Object.hasOwn(this.fields,name); }
 }
 const form = (id,fields={},dataset={}) => ({id,fields,dataset});
@@ -28,7 +31,7 @@ function start(override) {
     calls.push({url,method,body,signal});
     const result = override?.(url,method,body,signal);
     if (result !== undefined) return result;
-    return url === "/api/knowledge/dashboard" ? {counts:{total:0},entry_types:{reported:0,reconstructed:0,statistical:0,pattern:0},entry_type_labels:{reported:"来源报告的实例",reconstructed:"教学重构",statistical:"研究统计结论",pattern:"语言错误模式"},status_labels:{pending:"待复核",reviewed:"知识已复核",deprecated:"已停用"},rule_status_labels:{draft:"草案",active:"已启用",retired:"已停用"},coverage:[],taxonomy:[],settings:{enabled:false,interval_minutes:60,pair_target:100,next_run:null},cycles:[],imports:[],unmapped:0,source_health:[]} : {items:[],total:0};
+    return url === knowledgeDashboard ? {counts:{total:0},entry_types:{reported:0,reconstructed:0,statistical:0,pattern:0},entry_type_labels:{reported:"来源报告的实例",reconstructed:"教学重构",statistical:"研究统计结论",pattern:"语言错误模式"},status_labels:{pending:"待复核",reviewed:"知识已复核",deprecated:"已停用"},rule_status_labels:{draft:"草案",active:"已启用",retired:"已停用"},coverage:[],taxonomy:[],settings:{enabled:false,interval_minutes:60,pair_target:100,next_run:null},cycles:[],imports:[],unmapped:0,source_health:[]} : {items:[],total:0};
   },refresh:async () => { refreshes++; },openEditor:(title,html) => { editors.push({title,html}); return true; },closeEditor:() => { closes++; },notice:message => notices.push(message)};
   return {knowledge,ctx,calls,editors,notices,get refreshes(){return refreshes;},get closes(){return closes;}};
 }
@@ -256,13 +259,13 @@ test("overview and taxonomy read only the dashboard endpoint",async () => {
     await app.knowledge.handleClick({dataset:{knowledgeTab:tab}},app.ctx);
     await app.knowledge.renderView(app.ctx.api);
     assert.equal(app.calls.length,1);
-    assert.equal(app.calls[0].url,"/api/knowledge/dashboard");
+    assert.equal(app.calls[0].url,knowledgeDashboard);
   }
 });
 
 test("rule lists render fifty rows per page and reset pagination when filters change",async () => {
   const rows = Array.from({length:1686},(_,i) => ({id:`rule-${i}`,status:"draft",label:"误译",taxonomy_code:"accuracy.mistranslation",scope:{pair:"en>zh",domain:i < 3 ? "法律" : "通用"},check:"核对命题含义",limitations:"需完整语境",support_total:4,support_reviewed:0,reported_total:1,reconstructed_total:3}));
-  const app = start(url => url === "/api/knowledge/rules" ? {items:rows} : undefined);
+  const app = start(url => url === knowledgeRules ? {items:rows} : undefined);
   await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
   let html = await app.knowledge.renderView(app.ctx.api);
   assert.equal((html.match(/data-knowledge-rule="/g) || []).length,50);
@@ -302,17 +305,17 @@ test("the taxonomy view exposes definitions, checks and limitations and filters 
 
 test("local rule paging and filtering reuse the full rules and dashboard snapshots",async () => {
   const rows = Array.from({length:2273},(_,i) => ({id:`r${i}`,label:"误译",status:"draft",scope:{pair:"en>zh",domain:"通用"},support_total:1,support_reviewed:0}));
-  const app = start(url => url === "/api/knowledge/rules" ? {items:rows} : undefined);
+  const app = start(url => url === knowledgeRules ? {items:rows} : undefined);
   app.ctx.refresh = () => app.knowledge.renderView(app.ctx.api);
   await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
   await app.knowledge.handleClick({dataset:{knowledgeRulePage:"1"}},app.ctx);
   await app.knowledge.handleSubmit(form("knowledge-rule-filters",{q:"误译",status:"draft",pair:"en>zh"}),app.ctx);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,1);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,1);
+  assert.equal(app.calls.filter(call => call.url === knowledgeRules).length,1);
+  assert.equal(app.calls.filter(call => call.url === knowledgeDashboard).length,1);
   app.knowledge.invalidate();
   await app.knowledge.renderView(app.ctx.api);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,2);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,2);
+  assert.equal(app.calls.filter(call => call.url === knowledgeRules).length,2);
+  assert.equal(app.calls.filter(call => call.url === knowledgeDashboard).length,2);
 });
 
 test("successful review and organize invalidate cached knowledge and rule counts",async () => {
@@ -321,8 +324,8 @@ test("successful review and organize invalidate cached knowledge and rule counts
   await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
   await app.knowledge.handleSubmit(form("knowledge-review",{status:"reviewed",reviewer:"甲",review_note:"核对证据"},{id:"a",version:"1"}),app.ctx);
   await app.knowledge.handleClick({dataset:{knowledgeAction:"organize"}},app.ctx);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,3);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,3);
+  assert.equal(app.calls.filter(call => call.url === knowledgeDashboard).length,3);
+  assert.equal(app.calls.filter(call => call.url === knowledgeRules).length,3);
 });
 
 test("a committed import reloads the knowledge and rules snapshots",async () => {
@@ -333,25 +336,25 @@ test("a committed import reloads the knowledge and rules snapshots",async () => 
   upload.querySelector = () => ({files:[{name:"rows.xlsx",size:50,base64:"UEs="}]});
   await app.knowledge.handleSubmit(upload,app.ctx);
   await app.knowledge.handleClick({dataset:{knowledgeAction:"commit-import",previewId:"p"}},app.ctx);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,2);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,2);
+  assert.equal(app.calls.filter(call => call.url === knowledgeDashboard).length,2);
+  assert.equal(app.calls.filter(call => call.url === knowledgeRules).length,2);
 });
 
 test("a failed full-rules read does not cache a partial view or its rejection",async () => {
   let failed = true;
-  const app = start(url => url === "/api/knowledge/rules" && failed ? Promise.reject(new Error("offline")) : undefined);
+  const app = start(url => url === knowledgeRules && failed ? Promise.reject(new Error("offline")) : undefined);
   await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
   await assert.rejects(app.knowledge.renderView(app.ctx.api),/offline/);
   failed = false;
   await app.knowledge.renderView(app.ctx.api);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/dashboard").length,2);
-  assert.equal(app.calls.filter(call => call.url === "/api/knowledge/rules").length,2);
+  assert.equal(app.calls.filter(call => call.url === knowledgeDashboard).length,2);
+  assert.equal(app.calls.filter(call => call.url === knowledgeRules).length,2);
 });
 
 test("aborted reads cannot replace a later dashboard snapshot",async () => {
   let finishOld, reads = 0;
   const app = start(url => {
-    if (url !== "/api/knowledge/dashboard") return undefined;
+    if (url !== knowledgeDashboard) return undefined;
     if (++reads === 1) return new Promise(resolve => { finishOld = resolve; });
     return {counts:{total:99},taxonomy:[],coverage:[],settings:{}};
   });
@@ -425,7 +428,7 @@ test("reviewing the last filtered item on a page returns to an existing page",as
 test("rule export builds human checklist, csv and jsonl URLs and blocks unapplied rule filter drafts", async () => {
   const downloads = [];
   const rows = [{id:"r1",status:"active",label:"误译",taxonomy_code:"accuracy.mistranslation",scope:{pair:"en>zh",domain:"医疗"},check:"核对命题",limitations:"需语境",support_total:2,support_reviewed:2}];
-  const app = start(url => url === "/api/knowledge/rules" ? {items:rows} : undefined);
+  const app = start(url => url === knowledgeRules ? {items:rows} : undefined);
   app.ctx.downloadFile = async (url, filename) => { downloads.push({url, filename}); };
   await app.knowledge.handleClick({dataset:{knowledgeTab:"rules"}},app.ctx);
   await app.knowledge.handleSubmit(form("knowledge-rule-filters",{q:"医疗",status:"active",pair:"en>zh",taxonomy_code:"accuracy.mistranslation"}),app.ctx);
@@ -479,4 +482,60 @@ test("analytics tab, rule engineering exports, and rule spec UI work cleanly", a
   assert.match(detail, /knowledge-rule-spec/);
   assert.match(detail, /离线回测当前检测器/);
   assert.match(detail, /禁止寒暄前缀/);
+});
+
+test("saving and testing a detector preserve case sensitivity, script defaults and minimum length", async () => {
+  const app = start((_url,method) => method === "PUT" ? {id:"rule",version:4} : {caught_errors:1,evaluated_bad:2});
+  for (const [fields,expected] of [
+    [{detector_mode:"regex_source_target",source_pattern:"Name",target_pattern:"NOM",invert:"on"},
+      {mode:"regex_source_target",source_pattern:"Name",target_pattern:"NOM",ignore_case:false,invert:true}],
+    [{detector_mode:"untranslated_ratio",script:"cjk_in_target",min_chars:"37"},
+      {mode:"untranslated_ratio",script:"cjk_in_target",min_chars:37}],
+  ]) {
+    const spec = form("knowledge-rule-spec",{...fields,reviewer:"甲",review_note:"保存",mitigation_layers:["prompt"]},{id:"rule",version:"3"});
+    const box = {};
+    spec.querySelector = () => box;
+    await app.knowledge.handleClick({dataset:{knowledgeAction:"dry-run-rule"},closest:() => spec},app.ctx);
+    assert.match(box.innerHTML,/命中 1/);
+    await app.knowledge.handleSubmit(spec,app.ctx);
+    for (const call of app.calls.slice(-2)) assert.deepEqual(JSON.parse(JSON.stringify(call.body.detector)),expected);
+  }
+  const detail = app.knowledge.ruleDetail({id:"r",version:1,detector:{ignore_case:false,min_chars:37},mitigation_layers:["human_checklist","prompt"]});
+  assert.doesNotMatch(detail,/name="ignore_case" checked/);
+  assert.match(detail,/name="min_chars" value="37"/);
+  assert.ok(detail.indexOf('value="human_checklist" checked') < detail.indexOf('value="prompt" checked'));
+});
+
+test("late dry-run results cannot appear after edits or after opening another rule", async () => {
+  for (const replaced of [false,true]) {
+    let done;
+    const app = start(url => url.endsWith("/dry-run") ? new Promise(resolve => { done = resolve; }) : {id:"new",version:1});
+    const spec = form("knowledge-rule-spec",{detector_mode:"number_mismatch"},{id:"old",editRevision:"1"});
+    const box = {};
+    spec.querySelector = () => box;
+    const button = {dataset:{knowledgeAction:"dry-run-rule"},closest:() => spec};
+    const pending = app.knowledge.handleClick(button,app.ctx);
+    if (replaced) await app.knowledge.handleClick({dataset:{knowledgeRule:"new"}},app.ctx);
+    else spec.dataset.editRevision = "2";
+    done({caught_errors:7,evaluated_bad:7});
+    await pending;
+    assert.equal(box.innerHTML,undefined);
+    assert.equal(button.disabled,false);
+    assert.equal(app.notices.length,0);
+  }
+});
+
+test("analytics filter drafts keep the applied scope until submitted", async () => {
+  const app = start();
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"analytics"}},app.ctx);
+  const filters = form("knowledge-analytics-filters",{scope:"all",origin:""});
+  app.knowledge.updateFilterDraft(filters);
+  assert.equal(app.knowledge.hasFilterDraft(),false);
+  filters.fields.origin = "unknown";
+  app.knowledge.updateFilterDraft(filters);
+  assert.equal(app.knowledge.hasFilterDraft(),true);
+  await app.knowledge.handleSubmit(filters,app.ctx);
+  assert.equal(app.knowledge.hasFilterDraft(),false);
+  await app.knowledge.renderView(app.ctx.api);
+  assert.ok(app.calls.some(call => call.url === "/api/analytics/matrix?scope=all&origin=unknown"));
 });

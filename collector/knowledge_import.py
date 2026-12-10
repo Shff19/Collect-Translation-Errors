@@ -52,7 +52,7 @@ _LANGUAGES = {
     "菲律宾语": "fil", "他加禄语": "tl", "缅甸语": "my", "高棉语": "km", "老挝语": "lo",
 }
 _CODE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\Z")
-_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]")
 
 
 def _filename(filename):
@@ -100,7 +100,9 @@ def _detect_header(values):
         if all(value in names for value in required):
             if len(set(names) - {""}) != len([value for value in names if value]):
                 raise ValueError("表头含重复列名。")
-            return kind, {str(value).strip(): index for index, value in enumerate(values) if value is not None}
+            indices = {name: index for index, name in enumerate(names) if name}
+            labels = (*headers, "入库版本", "状态")
+            return kind, {label: indices[_header(label)] for label in labels if _header(label) in indices}
     return None
 
 
@@ -148,11 +150,12 @@ def _entry_type(kind, citation, model, source_text):
 
 
 def _item(kind, columns, values, filename, sheet, row, digest):
-    normalized_columns = {_header(key): index for key, index in columns.items()}
+    # Validate auxiliary columns as well, without normalizing each value twice.
+    values = [_text(value) for value in values]
 
     def get(label, optional=False):
-        index = normalized_columns.get(_header(label))
-        value = _text(values[index] if index is not None and index < len(values) else None)
+        index = columns.get(label)
+        value = values[index] if index is not None and index < len(values) else ""
         if not optional and not value:
             raise ValueError("缺少必填值：" + label)
         return value
@@ -180,9 +183,6 @@ def _item(kind, columns, values, filename, sheet, row, digest):
         model = get("模型 / 系统", optional=True)
         source, target, version, source_status = "", "", "", ""
     result = {key: get(label) for key, label in labels.items()}
-    # Reject formulas in any populated column, including auxiliary columns.
-    for value in values:
-        _text(value)
     result["source_url"] = public_url(result["source_url"])
     source_code, target_code, pair, source_original, target_original = _pair(result["original_pair"], source, target)
     result.update({
@@ -333,8 +333,11 @@ def parse_csv(content: bytes, filename: str) -> dict:
 def _jsonl_str(obj: dict, *keys: str) -> str:
     for key in keys:
         val = obj.get(key)
-        if val is not None and str(val).strip():
-            return _text(val)
+        if isinstance(val, (list, dict)):
+            raise ValueError(f"字段 {key} 需要单个文本值，不能使用数组或对象。")
+        text = _text(val)
+        if text:
+            return text
     return ""
 
 
@@ -348,7 +351,8 @@ def parse_jsonl(content: bytes, filename: str) -> dict:
     if _CONTROL.search(text):
         raise ValueError("JSONL 含无效控制字符。")
     items, errors, scanned = [], [], 0
-    for row_number, raw_line in enumerate(text.splitlines(), 1):
+    # U+2028/U+2029 may occur inside a JSON string; only physical lines delimit records.
+    for row_number, raw_line in enumerate(io.StringIO(text, newline=None), 1):
         line = raw_line.strip()
         if not line:
             continue
@@ -359,6 +363,8 @@ def parse_jsonl(content: bytes, filename: str) -> dict:
             obj = json.loads(line)
             if not isinstance(obj, dict):
                 raise ValueError("每行必须是 JSON 对象。")
+            if obj.get("instance_kind") == "production":
+                raise ValueError("生产实例须通过脱敏预览录入，不能作为评测记录导入。")
             source_text = _jsonl_str(obj, "source_text", "source", "src", "原文")
             translated_text = _jsonl_str(obj, "translated_text", "hypothesis", "translation", "output", "mt", "错误译文")
             if not source_text or not translated_text:
@@ -378,8 +384,9 @@ def parse_jsonl(content: bytes, filename: str) -> dict:
                 src_lang, tgt_lang, pair, src_orig, tgt_orig, pair_orig = "unknown", "unknown", "unknown>unknown", "", "", ""
             raw_url = _jsonl_str(obj, "source_url", "url", "参考链接")
             url = public_url(raw_url) if raw_url else ""
-            raw_type = _jsonl_str(obj, "entry_type").lower()
-            entry_type = raw_type if raw_type in ("observed", "reported", "reconstructed", "pattern") else "observed"
+            entry_type = _jsonl_str(obj, "entry_type").lower() or "observed"
+            if entry_type not in ("observed", "reported", "reconstructed", "pattern", "statistical", "source_note"):
+                raise ValueError("无法识别记录性质 entry_type，请明确后重新导入。")
             l1 = _jsonl_str(obj, "error_l1", "error_type", "dimension", "错误类型（一级）")
             l2 = _jsonl_str(obj, "error_l2", "taxonomy_code", "subtype", "错误类型（二级）")
             items.append({
@@ -418,7 +425,9 @@ def parse_jsonl(content: bytes, filename: str) -> dict:
                     "external_id": _jsonl_str(obj, "id", "external_id", "case_id"),
                 },
             })
-        except (ValueError, json.JSONDecodeError) as exc:
+        except RecursionError:
+            errors.append({"sheet": "JSONL", "row": row_number, "message": "JSON 嵌套层级过多。"})
+        except ValueError as exc:
             errors.append({"sheet": "JSONL", "row": row_number, "message": str(exc)})
     if not scanned:
         raise ValueError("JSONL 文件为空。")

@@ -16,7 +16,7 @@ def build_prompt_pack(rules: list[dict], *, fmt: str = "md", only_active: bool =
     """Generate a Prompt Engineering Guardrail Pack (Markdown or JSON) from rules."""
     selected = [
         r for r in (rules or [])
-        if r.get("status") != "retired" and (not only_active or r.get("status") == "active")
+        if not r.get("stale") and r.get("status") != "retired" and (not only_active or r.get("status") == "active")
     ]
     grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for rule in selected:
@@ -106,12 +106,13 @@ def build_prompt_pack(rules: list[dict], *, fmt: str = "md", only_active: bool =
     return ("\n".join(lines).rstrip() + "\n").encode("utf-8"), "text/markdown; charset=utf-8", "translation-prompt-pack.md"
 
 
-def build_rule_spec_package(rules: list[dict], *, knowledge=None, only_active: bool = False, with_dry_run: bool = False) -> dict:
+def build_rule_spec_package(rules: list[dict], *, knowledge=None, only_active: bool = False, with_dry_run: bool = False, conn=None) -> dict:
     """Export rules grouped by intervention layer with deterministic detectors and optional dry-run stats."""
     selected = [
         r for r in (rules or [])
-        if r.get("status") != "retired" and (not only_active or r.get("status") == "active")
+        if not r.get("stale") and r.get("status") != "retired" and (not only_active or r.get("status") == "active")
     ]
+    summaries = knowledge.rule_dry_run_summaries(selected, conn) if with_dry_run and knowledge is not None else {}
     by_layer: dict[str, list[str]] = {layer: [] for layer in MITIGATION_LAYERS}
     exported_rules = []
     for rule in selected:
@@ -136,18 +137,7 @@ def build_rule_spec_package(rules: list[dict], *, knowledge=None, only_active: b
             "sources": rule.get("sources") or [],
         }
         if with_dry_run and knowledge is not None and entry["detector"]:
-            try:
-                report = knowledge.dry_run_rule(identifier=entry["id"])
-                entry["dry_run_summary"] = {
-                    "evaluated_bad": report["evaluated_bad"],
-                    "caught_errors": report["caught_errors"],
-                    "evaluated_good": report["evaluated_good"],
-                    "false_positives": report["false_positives"],
-                    "recall_hint": report["recall_hint"],
-                    "precision_hint": report["precision_hint"],
-                }
-            except ValueError:
-                entry["dry_run_summary"] = None
+            entry["dry_run_summary"] = summaries.get(entry["id"])
         exported_rules.append(entry)
         for layer in layers:
             if layer in by_layer:
@@ -175,7 +165,6 @@ def build_eval_pairs_jsonl(cases: list[dict], knowledge_items: list[dict] | None
     """Export reviewed (source, bad_translation, good_translation) contrastive regression pairs as JSONL."""
     rows = []
     seen = set()
-    synced_case_ids = set()
 
     for case in cases or []:
         if case.get("instance_kind") == "production" or case.get("status") != "verified":
@@ -190,7 +179,6 @@ def build_eval_pairs_jsonl(cases: list[dict], knowledge_items: list[dict] | None
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        synced_case_ids.add(case.get("id", ""))
         mapped = classify_case(case.get("error_type", ""))
         rows.append({
             "schema_version": 1,
@@ -216,7 +204,8 @@ def build_eval_pairs_jsonl(cases: list[dict], knowledge_items: list[dict] | None
     for item in knowledge_items or []:
         if item.get("status") != "reviewed" or item.get("entry_type") in ("source_note", "statistical"):
             continue
-        if item.get("source_case_id") and item.get("source_case_id") in synced_case_ids:
+        # Projected cases belong exclusively to the authoritative, filtered case selection.
+        if item.get("source_case_id") or item.get("instance_kind") == "production":
             continue
         src = str(item.get("source_text") or "").strip()
         bad = str(item.get("translated_text") or "").strip()

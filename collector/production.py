@@ -54,10 +54,10 @@ def strip_preview(text: str, names: list[str] | None = None) -> dict:
     found = []
 
     def replace(pattern, label, value):
-        hits = [m.group(0) for m in pattern.finditer(value)]
-        if hits:
-            found.extend({"kind": label, "value": item} for item in hits)
-        return pattern.sub(lambda _match: "[" + label + "]", value)
+        mask = "[" + label + "]"
+        cleaned, count = pattern.subn(mask, value)
+        found.extend({"kind": label, "value": mask} for _ in range(count))
+        return cleaned
 
     cleaned = replace(_SECRET, "密钥", raw)
     cleaned = replace(_EMAIL, "邮箱", cleaned)
@@ -68,12 +68,7 @@ def strip_preview(text: str, names: list[str] | None = None) -> dict:
         key=lambda item: (-len(item), item.casefold()),
     )
     for token in tokens:
-        pattern = re.compile(re.escape(token), re.I)
-        hits = [m.group(0) for m in pattern.finditer(cleaned)]
-        if not hits:
-            continue
-        found.extend({"kind": "客户名", "value": item} for item in hits)
-        cleaned = pattern.sub("[客户名]", cleaned)
+        cleaned = replace(re.compile(re.escape(token), re.I), "客户名", cleaned)
     return {
         "text": cleaned,
         "redactions": found,

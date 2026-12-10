@@ -455,7 +455,31 @@ class Store:
             self._put(conn, "revision", {"case_id": identifier, "before": prior, "after_version": saved["version"], "reviewer": body["reviewer"], "note": body["review_note"]})
             return saved
 
-    def query_cases(self, filters=None, page=1, page_size=40, all_rows=False):
+    def record_page(self, where, values, order, page, page_size, *, all_rows=False, projection="body", fields=(), conn=None):
+        """Read a list and its total from one snapshot. SQL fragments come from the callers' allowlists."""
+        if conn is None:
+            with self.connect() as connection:
+                connection.execute("BEGIN")
+                return self.record_page(where, values, order, page, page_size, all_rows=all_rows,
+                                        projection=projection, fields=fields, conn=connection)
+        if fields:
+            projection = "json_extract(body," + ",".join("'$." + field + "'" for field in fields) + ")"
+        sql = f"SELECT {projection} FROM records WHERE {where} ORDER BY {order}"
+        args = list(values)
+        if not all_rows:
+            sql += " LIMIT ? OFFSET ?"
+            args.extend([page_size, (page - 1) * page_size])
+        decoded = (json.loads(row[0]) for row in conn.execute(sql, args))
+        items = [dict(zip(fields, row)) for row in decoded] if fields else list(decoded)
+        if all_rows:
+            total = len(items)
+        elif len(items) < page_size and (items or page == 1):
+            total = (page - 1) * page_size + len(items)
+        else:
+            total = conn.execute("SELECT count(*) FROM records WHERE " + where, values).fetchone()[0]
+        return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+    def query_cases(self, filters=None, page=1, page_size=40, all_rows=False, *, conn=None):
         filters = filters or {}
         clauses, values = ["kind='case'"], []
         for field in ("source_lang", "target_lang"):
@@ -513,15 +537,7 @@ class Store:
         order = {"published_desc": "json_extract(body,'$.published_date') DESC, created DESC, rowid DESC",
                  "published_asc": "(json_extract(body,'$.published_date')=''), json_extract(body,'$.published_date') ASC, created DESC, rowid DESC",
                  }.get(filters.get("sort") or "collected", "created DESC, rowid DESC")
-        with self.connect() as conn:
-            total = conn.execute("SELECT count(*) FROM records WHERE " + where, values).fetchone()[0]
-            sql = "SELECT body FROM records WHERE " + where + " ORDER BY " + order
-            args = list(values)
-            if not all_rows:
-                sql += " LIMIT ? OFFSET ?"
-                args.extend([page_size, (page - 1) * page_size])
-            items = [json.loads(row[0]) for row in conn.execute(sql, args)]
-            return {"items": items, "total": total, "page": page, "page_size": page_size}
+        return self.record_page(where, values, order, page, page_size, all_rows=all_rows, conn=conn)
 
     def article_list(self, page=1, status="", plan_id="", run_id=""):
         clauses, values = ["kind='article'"], []
@@ -534,11 +550,8 @@ class Store:
         if run_id:
             clauses.append(self._run_filter("article_ids", "json_extract(body,'$.run_id')=?"))
             values.extend([run_id] * 3)
-        where = " AND ".join(clauses)
-        with self.connect() as conn:
-            total = conn.execute("SELECT count(*) FROM records WHERE " + where, values).fetchone()[0]
-            items = [json.loads(row[0]) for row in conn.execute("SELECT json_remove(body,'$.text','$.structured') FROM records WHERE " + where + " ORDER BY updated DESC,rowid DESC LIMIT 30 OFFSET ?", [*values, (page - 1) * 30])]
-            return {"items": items, "total": total, "page": page, "page_size": 30}
+        return self.record_page(" AND ".join(clauses), values, "updated DESC,rowid DESC", page, 30,
+                                projection="json_remove(body,'$.text','$.structured')")
 
     RUN_EVENTS_SHOWN = 100
 
@@ -567,12 +580,17 @@ class Store:
     def stats(self, conn=None):
         if conn is None:
             with self.connect() as connection:
+                connection.execute("BEGIN")
                 return self.stats(connection)
-        counts = dict(conn.execute("SELECT kind,count(*) FROM records GROUP BY kind").fetchall())
-        statuses = dict(conn.execute("SELECT json_extract(body,'$.status'),count(*) FROM records WHERE kind='case' GROUP BY 1").fetchall())
-        categories = dict(conn.execute("SELECT json_extract(body,'$.error_type'),count(*) FROM records WHERE kind='case' AND json_extract(body,'$.status')!='rejected' GROUP BY 1").fetchall())
+        counts = dict(conn.execute("SELECT kind,count(*) FROM records WHERE kind IN ('article','plan','production_instance') GROUP BY kind"))
+        statuses, categories = {}, {}
+        for status, category, count in conn.execute("""SELECT json_extract(body,'$.status'),json_extract(body,'$.error_type'),count(*)
+                FROM records WHERE kind='case' GROUP BY 1,2"""):
+            statuses[status] = statuses.get(status, 0) + count
+            if status is not None and status != "rejected":
+                categories[category] = categories.get(category, 0) + count
         return {
-            "cases": counts.get("case", 0),
+            "cases": sum(statuses.values()),
             "articles": counts.get("article", 0),
             "plans": counts.get("plan", 0),
             "production_instances": counts.get("production_instance", 0),

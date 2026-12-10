@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterable
 
 from .schema import normalized
 
@@ -43,7 +44,7 @@ def _compile_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
     flags = re.IGNORECASE if ignore_case else 0
     try:
         return re.compile(text, flags)
-    except re.error as exc:
+    except (re.error, OverflowError, RecursionError) as exc:
         raise ValueError(f"正则表达式语法无效：{exc}") from exc
 
 
@@ -82,7 +83,7 @@ def validate_detector(detector: dict | None) -> dict | None:
         try:
             threshold = float(detector.get("threshold", 0.45 if script == "latin_in_target" else 0.15))
             min_chars = int(detector.get("min_chars", 12))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("阈值或最小字符数格式无效。") from exc
         if not 0.05 <= threshold <= 0.98:
             raise ValueError("源语残留比例阈值须在 0.05 到 0.98 之间。")
@@ -135,72 +136,67 @@ def _check_single(clean: dict, source_text: str, target_text: str, compiled: dic
     return False
 
 
-def dry_run_detector(detector: dict, items: list[dict], max_samples: int = 8) -> dict:
-    """Evaluate a validated detector against library (source, bad, good) pairs."""
-    clean = validate_detector(detector)
-    if not clean:
-        raise ValueError("请先提供有效的确定性检测器配置。")
-    compiled = {}
-    if clean["mode"] in ("regex_target", "regex_source_target"):
-        compiled["target"] = _compile_safe_regex(clean["target_pattern"], clean.get("ignore_case", True))
-    if clean["mode"] == "regex_source_target":
-        compiled["source"] = _compile_safe_regex(clean["source_pattern"], clean.get("ignore_case", True))
+class DetectorEvaluation:
+    """Accumulate one detector's counts while reading the corpus once."""
 
-    evaluated_bad = 0
-    caught_errors = 0
-    evaluated_good = 0
-    false_positives = 0
-    caught_samples: list[dict] = []
-    missed_samples: list[dict] = []
-    false_positive_samples: list[dict] = []
+    def __init__(self, detector, max_samples=8):
+        self.detector = validate_detector(detector)
+        if not self.detector:
+            raise ValueError("请先提供有效的确定性检测器配置。")
+        self.compiled = {}
+        for side in ("source", "target"):
+            pattern = self.detector.get(side + "_pattern")
+            if pattern:
+                self.compiled[side] = _compile_safe_regex(pattern, self.detector["ignore_case"])
+        self.max_samples = max_samples
+        self.evaluated_bad = self.caught_errors = self.evaluated_good = self.false_positives = 0
+        self.caught_samples, self.missed_samples, self.false_positive_samples = [], [], []
 
-    for item in items or []:
+    def add(self, item):
         src = str(item.get("source_text") or "").strip()
         bad = str(item.get("translated_text") or "").strip()
         if not src or not bad:
-            continue
-        evaluated_bad += 1
-        bad_hit = _check_single(clean, src, bad, compiled)
-        sample = {
-            "id": item.get("id", ""),
-            "pair": item.get("pair", ""),
-            "taxonomy_code": item.get("taxonomy_code", ""),
-            "status": item.get("status", ""),
-            "model_reported": item.get("model_reported", ""),
-            "source_text": src[:240],
-            "translated_text": bad[:240],
-            "corrected_text": str(item.get("corrected_text") or "").strip()[:240],
-        }
-        if bad_hit:
-            caught_errors += 1
-            if len(caught_samples) < max_samples:
-                caught_samples.append(sample)
-        else:
-            if len(missed_samples) < max_samples:
-                missed_samples.append(sample)
-
+            return
+        self.evaluated_bad += 1
+        hit = _check_single(self.detector, src, bad, self.compiled)
+        self.caught_errors += hit
         good = str(item.get("corrected_text") or "").strip()
+        false_positive = False
         if good and normalized(good) != normalized(bad):
-            evaluated_good += 1
-            if _check_single(clean, src, good, compiled):
-                false_positives += 1
-                if len(false_positive_samples) < max_samples:
-                    false_positive_samples.append(sample)
+            self.evaluated_good += 1
+            false_positive = _check_single(self.detector, src, good, self.compiled)
+            self.false_positives += false_positive
 
-    recall_hint = round(caught_errors / evaluated_bad, 4) if evaluated_bad else None
-    denom = caught_errors + false_positives
-    precision_hint = round(caught_errors / denom, 4) if denom else None
+        samples = self.caught_samples if hit else self.missed_samples
+        keep_bad = len(samples) < self.max_samples
+        keep_good = false_positive and len(self.false_positive_samples) < self.max_samples
+        if keep_bad or keep_good:
+            sample = {k: item.get(k, "") for k in ("id", "pair", "taxonomy_code", "status", "model_reported")}
+            sample.update(source_text=src[:240], translated_text=bad[:240], corrected_text=good[:240])
+            if keep_bad:
+                samples.append(sample)
+            if keep_good:
+                self.false_positive_samples.append(sample)
+
+    def summary(self):
+        hits = self.caught_errors + self.false_positives
+        return {
+            "evaluated_bad": self.evaluated_bad, "caught_errors": self.caught_errors,
+            "evaluated_good": self.evaluated_good, "false_positives": self.false_positives,
+            "recall_hint": round(self.caught_errors / self.evaluated_bad, 4) if self.evaluated_bad else None,
+            "precision_hint": round(self.caught_errors / hits, 4) if hits else None,
+        }
+
+
+def dry_run_detector(detector: dict, items: Iterable[dict], max_samples: int = 8) -> dict:
+    """Evaluate a validated detector against library (source, bad, good) pairs."""
+    evaluation = DetectorEvaluation(detector, max_samples)
+    for item in items or ():
+        evaluation.add(item)
     return {
-        "detector": clean,
-        "evaluated_bad": evaluated_bad,
-        "caught_errors": caught_errors,
-        "missed_errors": evaluated_bad - caught_errors,
-        "evaluated_good": evaluated_good,
-        "false_positives": false_positives,
-        "recall_hint": recall_hint,
-        "precision_hint": precision_hint,
-        "caught_samples": caught_samples,
-        "missed_samples": missed_samples,
-        "false_positive_samples": false_positive_samples,
+        **evaluation.summary(), "detector": evaluation.detector,
+        "missed_errors": evaluation.evaluated_bad - evaluation.caught_errors,
+        "caught_samples": evaluation.caught_samples, "missed_samples": evaluation.missed_samples,
+        "false_positive_samples": evaluation.false_positive_samples,
         "honesty": "离线回测仅反映当前库内样本的命中与误报线索，不等于线上真实准确率，也不自动判错或改写译文。",
     }

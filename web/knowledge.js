@@ -32,9 +32,12 @@ const TEKnowledge = (() => {
     detailSerial++;
     detailController?.abort(); detailController = null;
   }
-  function invalidate() {
+  function invalidateSnapshots() {
     cacheEpoch++; viewSerial++;
     snapshots.dashboard = null; snapshots.rules = null;
+  }
+  function invalidate() {
+    invalidateSnapshots();
     cancelDetails();
   }
   function currentRead(serial, epoch, signal) {
@@ -63,7 +66,7 @@ const TEKnowledge = (() => {
   }
   function filterQuery(page=true) {
     const params = new URLSearchParams(Object.entries(state.filters).filter(([,value]) => value));
-    if (page) params.set("page", String(state.page));
+    if (page) { params.set("page", String(state.page)); params.set("compact","true"); }
     return params.toString();
   }
   function ruleFilterQuery() {
@@ -85,9 +88,11 @@ const TEKnowledge = (() => {
     return `/api/knowledge/rules/export.${kind}?${q}`;
   }
   function updateFilterDraft(form) {
-    const fields = {"knowledge-filters":["q","entry_type","status","pair","domain","taxonomy_code"],"knowledge-rule-filters":["q","status","pair","taxonomy_code"],"knowledge-taxonomy-filters":["q"]}[form.id];
+    const fields = {"knowledge-filters":["q","entry_type","status","pair","domain","taxonomy_code"],"knowledge-rule-filters":["q","status","pair","taxonomy_code"],
+      "knowledge-analytics-filters":["scope","pair","domain","origin"],"knowledge-taxonomy-filters":["q"]}[form.id];
     if (!fields) return false;
-    const applied = form.id === "knowledge-filters" ? state.filters : form.id === "knowledge-rule-filters" ? state.ruleFilters : {q:state.taxonomyQuery};
+    const applied = {"knowledge-filters":state.filters, "knowledge-rule-filters":state.ruleFilters,
+      "knowledge-analytics-filters":{scope:"all", ...state.analyticsFilters}, "knowledge-taxonomy-filters":{q:state.taxonomyQuery}}[form.id];
     const data = new FormData(form);
     state.filtersDirty = fields.some(key => String(data.get(key) || "").trim() !== (applied[key] || ""));
     return true;
@@ -112,10 +117,16 @@ const TEKnowledge = (() => {
     if (ctx.closeEditor) ctx.closeEditor();
     else document.querySelector("#editor").close();
   }
-  async function finish(ctx, message) {
+  async function finish(ctx, message, checkEditor, saved) {
+    const owner = checkEditor?.(saved);
+    if (owner === "replaced") {
+      invalidateSnapshots();
+      if (ctx.isKnowledgeView?.() && !state.filtersDirty) await ctx.refresh?.({keepKnowledgeDetail:true});
+      return;
+    }
     invalidate();
-    closeEditor(ctx);
-    ctx.notice?.(message);
+    if (owner !== "edited") closeEditor(ctx);
+    ctx.notice?.(owner === "edited" ? message + "其他修改已保留，尚未保存。" : message);
     await ctx.refresh?.();
   }
   function coverageHtml(rows) {
@@ -151,7 +162,7 @@ const TEKnowledge = (() => {
     const rows = Array.isArray(data) ? data : data.items || data.rules || [];
     const f = state.ruleFilters;
     const needle = String(f.q || "").toLocaleLowerCase();
-    const filtered = rows.filter(rule => (!f.status || rule.status === f.status) && (!f.pair || rule.scope?.pair === f.pair) && (!f.taxonomy_code || rule.taxonomy_code === f.taxonomy_code) && (!needle || [rule.label,rule.check,rule.limitations,rule.taxonomy_code,rule.scope?.pair,rule.scope?.domain].some(value => String(value || "").toLocaleLowerCase().includes(needle))));
+    const filtered = rows.filter(rule => (!f.status || rule.status === f.status) && (!f.pair || rule.scope?.pair?.toLowerCase() === f.pair.toLowerCase()) && (!f.taxonomy_code || rule.taxonomy_code === f.taxonomy_code) && (!needle || [rule.label,rule.check,rule.limitations,rule.prompt_guidance,rule.taxonomy_code,rule.scope?.pair,rule.scope?.domain].some(value => String(value || "").toLocaleLowerCase().includes(needle))));
     const pageSize = 50, total = filtered.length;
     state.rulePage = Math.min(Math.max(1,state.rulePage),Math.max(1,Math.ceil(total / pageSize)));
     const visible = filtered.slice((state.rulePage - 1) * pageSize,state.rulePage * pageSize);
@@ -183,14 +194,15 @@ const TEKnowledge = (() => {
     state.dashboard = data.dashboard || data;
     const tabs = {items:"知识条目",rules:"分类与规则",analytics:"系统分析",overview:"覆盖与整理",taxonomy:"分类体系"};
     const content = tab === "overview" ? overviewHtml(state.dashboard) : tab === "taxonomy" ? taxonomyHtml() : tab === "rules" ? rulesHtml(data.rules || state.dashboard.rules || []) : tab === "analytics" ? analyticsHtml(data.analytics || {}) : itemsHtml(data.items || {items:[]});
-    return `${headlineHtml(state.dashboard)}<div class="actions section-gap">${Object.entries(tabs).map(([key,label]) => `<button data-knowledge-tab="${key}"${tab === key ? ' class="primary"' : ""}>${label}</button>`).join("")}</div>${content}`;
+    const draft = tab === "analytics" ? `<p id="knowledge-filter-draft" role="status"${state.filtersDirty ? "" : " hidden"}>分析条件尚未应用，请点击“刷新分析”。</p>` : "";
+    return `${headlineHtml(state.dashboard)}<div class="actions section-gap">${Object.entries(tabs).map(([key,label]) => `<button data-knowledge-tab="${key}"${tab === key ? ' class="primary"' : ""}>${label}</button>`).join("")}</div>${draft}${content}`;
   }
-  async function renderView(api, signal) {
-    cancelDetails();
+  async function renderView(api, signal, keepDetails=false) {
+    if (!keepDetails) cancelDetails();
     const serial = ++viewSerial, epoch = cacheEpoch, tab = state.tab;
-    const calls = [readSnapshot("dashboard","/api/knowledge/dashboard",api,signal,serial,epoch)];
+    const calls = [readSnapshot("dashboard","/api/knowledge/dashboard?compact=true",api,signal,serial,epoch)];
     if (tab === "items") calls.push(api(`/api/knowledge/items?${filterQuery()}`,"GET",undefined,signal));
-    else if (tab === "rules") calls.push(readSnapshot("rules","/api/knowledge/rules",api,signal,serial,epoch));
+    else if (tab === "rules") calls.push(readSnapshot("rules","/api/knowledge/rules?compact=true",api,signal,serial,epoch));
     else if (tab === "analytics") calls.push(api(`/api/analytics/matrix?${analyticsQuery()}`,"GET",undefined,signal));
     const [dashboard,initial] = await Promise.all(calls);
     currentRead(serial,epoch,signal);
@@ -214,14 +226,30 @@ const TEKnowledge = (() => {
   function sourceHtml(source, item) {
     const type = source.entry_type || item.entry_type;
     const hasVariant = ["source_text","translated_text","corrected_text","explanation"].some(key => Object.hasOwn(source,key));
-    return `<div class="evidence"><div>${sourceLink(source.source_url,source.source_title)}</div><div class="cell-meta">${escape(source.file || "")} · ${escape(source.sheet || "")} · 行 ${escape(source.row ?? "—")} · 原 ID ${escape(source.external_id || "未提供")}</div><p>记录性质：${escape(types()[type] || type)} · 引用类型：${escape(source.citation_kind || "未知")} · 来源状态：${escape(source.source_status || "未核对")}</p><p>来源所述模型：${escape(source.model_reported || "未披露")} · 记录日期：${escape(source.record_date || "未知")}</p>${hasVariant ? `<details${item.conflicting_sources ? " open" : ""}><summary>此来源的原始句对与说明</summary>${field("此来源原文",source.source_text)}${field("此来源错译 / 易错译法",source.translated_text)}${field("此来源参考译法",source.corrected_text)}${field("此来源说明",source.explanation)}<p>此来源原分类：${escape([source.error_l1,source.error_l2].filter(Boolean).join(" / ") || "未提供")} · ${escape(source.domain || "未分类")}</p></details>` : ""}</div>`;
+    return `<div class="evidence">
+      <div>${sourceLink(source.source_url,source.source_title)}</div>
+      ${source.file || source.external_id ? `<div class="cell-meta">${escape(source.file || "")} · ${escape(source.sheet || "")} · 行 ${escape(source.row ?? "—")} · 原 ID ${escape(source.external_id || "未提供")}</div>` : ""}
+      <p>记录性质：${escape(types()[type] || type)} · 引用类型：${escape(source.citation_kind || "未知")} · 来源状态：${escape(source.source_status || "未核对")}</p>
+      <p>来源所述模型：${escape(source.model_reported || "未披露")} · 记录日期：${escape(source.record_date || "未知")}${source.recorded_at ? ` · 本地录入：${escape(stamp(source.recorded_at))}` : ""}</p>
+      ${hasVariant ? `<details${item.conflicting_sources ? " open" : ""}><summary>此来源的原始句对与说明</summary>
+        ${field("此来源原文",source.source_text)}${field("此来源错译 / 易错译法",source.translated_text)}
+        ${field("此来源参考译法",source.corrected_text)}${field("此来源说明",source.explanation)}
+        ${source.context ? field("此来源语境",source.context) : ""}${source.prevention ? field("此来源预防建议",source.prevention) : ""}
+        <p>此来源原分类：${escape([source.error_l1,source.error_l2].filter(Boolean).join(" / ") || "未提供")} · ${escape(source.domain || "未分类")} · 严重度：${escape(source.severity_original || "未提供")}</p>
+      </details>` : ""}</div>`;
   }
   function itemDetail(data, ctx) {
     const item = data.item || data;
     const sources = item.sources || [];
     const reviews = data.reviews || item.reviews || [];
     const reviewer = item.reviewer || ctx?.defaultReviewer?.() || "";
-    const nature = item.entry_type === "source_note" ? "这是正文研究线索，尚未提取完整原文与错译句对；正文摘录不构成已确认案例。分类或复核不会将其变成实际实例；可查看缓存全文并人工补录有正文证据的案例。" : item.entry_type === "reconstructed" ? "这是教学重构，不代表某模型实际出错。" : item.entry_type === "statistical" ? "这是研究统计结论，不是可核验的实际句对；占位示例不能充当模型输出或错误事件。" : item.entry_type === "pattern" ? "这是语言错误模式；示例不能直接作为公开事件证据。" : "这是来源报告的实例；核对原始报告及引用证据后再复核。";
+    const nature = {
+      source_note:"这是正文研究线索，尚未提取完整原文与错译句对；正文摘录不构成已确认案例。分类或复核不会将其变成实际实例；可查看缓存全文并人工补录有正文证据的案例。",
+      reconstructed:"这是教学重构，不代表某模型实际出错。",
+      statistical:"这是研究统计结论，不是可核验的实际句对；占位示例不能充当模型输出或错误事件。",
+      pattern:"这是语言错误模式；示例不能直接作为公开事件证据。",
+      observed:"这是本地录入或评测日志导入的实测 LLM 实例。请核对任务语境、所报模型及实际输出。",
+    }[item.entry_type] || "这是来源报告的实例；核对原始报告及引用证据后再复核。";
     const conflict = item.conflicting_sources ? '<div class="help-box danger"><strong>合并来源存在差异。</strong> 当前主记录保留首份来源的记录性质与句对，不代表所有来源均认可该性质或译法。请逐份核对下方原始句对、分类和引用性质；来源差异尚未自动裁决。</div>' : "";
     const review = item.source_case_id ? `<div class="help-box">本条来自已有案例库，复核状态跟随原案例。请在原案例复核后重新整理。<div class="actions"><button type="button" data-case="${escape(item.source_case_id)}">打开原案例复核</button></div></div>` : `<form id="knowledge-review" data-id="${escape(item.id)}" data-version="${escape(item.version)}" class="section-gap"><fieldset class="form-section"><legend>人工复核</legend>${reviewFields(item.status,reviewer,item.review_note)}<label>本地分类映射<select name="taxonomy_code">${options(Object.fromEntries(taxonomy().map(row => [row.code,taxonomyLabel(row.code)])),item.taxonomy_code,"保持当前 / 尚未映射")}</select></label><label>人工预防与检查建议<textarea name="prevention" rows="4" maxlength="6000">${escape(item.prevention || "")}</textarea></label><p class="form-note">复核只确认这条研究记录；不会将教学重构变为来源报告或自动进入训练集。停用保留来源与历史。任何状态的复核均需署名和说明。</p></fieldset><div class="form-footer"><button type="button" data-close="editor">关闭</button><button type="submit" class="primary">保存复核</button></div></form>`;
     return `<div class="pill-line">${badge(item.entry_type,types())}${badge(item.status,statuses)}<span class="muted">版本 ${escape(item.version)} · ${escape(item.pair || "")}</span></div>${conflict}<div class="help-box">${escape(nature)}${item.require_second_review ? " 此条需要两位不同复核人；第一位保存后记录首审，条目仍为待复核。" : ""}</div>${item.source_article_id ? `<div class="actions"><button type="button" data-article="${escape(item.source_article_id)}">查看缓存全文与人工补录</button></div>` : ""}${field("来源标题",item.source_title)}${field("原文",item.source_text)}${field("错误译文 / 易错译法",item.translated_text)}${field("正确译文 / 参考译法",item.corrected_text)}${field(item.entry_type === "source_note" ? "正文摘录（尚未提取完整句对）" : "说明与原因",item.explanation)}${field("预防与检查方法",item.prevention)}${field("语境",item.context)}<div class="evidence"><p>来源所述模型：${escape(item.model_reported || "未披露")}</p><p>来源严重度：${escape(item.severity_original || "未提供")} · 来源频率：${escape(item.frequency || "未提供")}</p><p class="form-note">保留来源原口径；频率和严重度不自动换算为标准扣分或总体发生率。</p></div><section class="evidence"><h3>分类依据</h3><p>${escape(taxonomyLabel(item.taxonomy_code))} · ${escape(item.dimension || "")}</p><p>原分类：${escape([item.error_l1,item.error_l2].filter(Boolean).join(" / ") || "未提供")}</p><p>${escape(item.classification_basis || "待补充")}</p>${item.unmapped ? '<p class="danger">原分类尚未映射，需要人工核对。</p>' : ""}</section><h3>引用与导入来源</h3>${sources.length ? sources.map(source => sourceHtml(source,item)).join("") : '<p class="muted">尚无来源记录。</p>'}${review}${reviews.length ? `<details><summary>复核历史（${escape(reviews.length)} 次）</summary>${reviews.map(row => `<div class="evidence">${escape(row.reviewer || "未署名")} · ${escape(stamp(row.time || row.created || row.reviewed_at))}<p>${escape(row.review_note || row.note || "")}</p></div>`).join("")}</details>` : ""}`;
@@ -231,34 +259,80 @@ const TEKnowledge = (() => {
     const examples = rule.examples || [];
     const reviewer = rule.reviewer || ctx?.defaultReviewer?.() || "";
     const curLayers = new Set(rule.mitigation_layers || []);
+    const labels = layersMap(), layerOrder = [...new Set([...curLayers, ...Object.keys(labels)])].filter(key => Object.hasOwn(labels,key));
     const det = rule.detector || {};
     const preventions = rule.prevention_digest || [];
     const models = Object.entries(rule.models_reported || {}).map(([k,v]) => `${k} (${v})`).join("、");
-    return `<div class="pill-line">${badge(rule.status,ruleStatuses)}<b>${escape(rule.label || taxonomyLabel(rule.taxonomy_code))}</b><span class="muted">版本 ${escape(rule.version)}</span></div><p>${escape(rule.scope?.pair || "不限语言对")} · ${escape(rule.scope?.domain || "不限领域")}</p>${field("检查建议",rule.check)}${field("适用边界与限制",rule.limitations)}${preventions.length ? field("聚合预防建议（来自支持条目）",preventions.join("\n")) : ""}${models ? `<p class="form-note">相关声明模型（样本数，非错误率）：${escape(models)}</p>` : ""}<div class="help-box">共 ${escape(rule.support_total ?? 0)} 条支持，已复核 ${escape(rule.support_reviewed ?? 0)}；来源报告 ${escape(rule.reported_total ?? 0)}，实测 ${escape(rule.observed_total ?? 0)}，重建示例 ${escape(rule.reconstructed_total ?? 0)}。规则命中只是复核提示，不能直接判错。</div><form id="knowledge-rule-spec" data-id="${escape(rule.id)}" data-version="${escape(rule.version)}" class="section-gap"><fieldset class="form-section"><legend>工程化改进方案与离线回测</legend><div class="pill-line">${Object.entries(layersMap()).map(([key,label]) => `<label class="check"><input type="checkbox" name="mitigation_layers" value="${escape(key)}"${curLayers.has(key) ? " checked" : ""}>${escape(label)}</label>`).join("")}</div><label>Prompt 约束条款（将导出至 Prompt 护栏包）<textarea name="prompt_guidance" rows="3" maxlength="4000">${escape(rule.prompt_guidance || "")}</textarea></label><div class="form-grid"><label>确定性检测器（可选）<select name="detector_mode">${options(detectorsMap(),det.mode || "","不配置检测器")}</select></label><label>源文正则（regex_source_target）<input name="source_pattern" value="${escape(det.source_pattern || "")}" maxlength="300"></label><label>目标文正则（regex_target / source_target）<input name="target_pattern" value="${escape(det.target_pattern || "")}" maxlength="300"></label><label>残留检测脚本（untranslated_ratio）<select name="script">${options({latin_in_target:"目标文中拉丁字母残留",cjk_in_target:"目标文中 CJK 字符残留"},det.script || "latin_in_target",null)}</select></label><label>残留阈值（0.05–0.98）<input name="threshold" type="number" step="0.05" min="0.05" max="0.98" value="${escape(det.threshold ?? 0.45)}"></label><label class="check"><input type="checkbox" name="invert"${det.invert ? " checked" : ""}>反转条件（未命中时报警）</label></div><div class="actions section-gap"><button type="button" data-knowledge-action="dry-run-rule" data-rule-id="${escape(rule.id)}">离线回测当前检测器</button><span class="muted">使用库内同语对/同分类句对回测命中与误报，不修改数据</span></div><div id="rule-dry-run-result"></div><div class="form-grid section-gap">${input("reviewer","修订人",reviewer)}${input("review_note","修订说明","更新工程改进规格")}</div><p class="form-note">保存工程规格会将已启用规则退回草案，需重新审核启用。</p></fieldset><div class="form-footer"><button type="submit">保存工程规格</button></div></form><h3>支持条目</h3>${examples.map(item => `<div class="evidence">${badge(item.entry_type,types())}${badge(item.status,statuses)} <button type="button" data-knowledge-item="${escape(item.id)}">核对条目</button><p>${escape(item.source_text || "")}</p><p>错译：${escape(item.translated_text || "未提供")}</p><p>参考：${escape(item.corrected_text || "未提供")}</p></div>`).join("") || '<p class="muted">没有可展示的示例。</p>'}<h3>来源链接</h3>${(rule.sources || []).map(source => `<p>${sourceLink(typeof source === "string" ? source : source.url || source.source_url,typeof source === "string" ? source : source.title || source.source_title)}</p>`).join("")}<form id="knowledge-rule-review" data-id="${escape(rule.id)}" data-version="${escape(rule.version)}" data-reviewed="${escape(rule.support_reviewed ?? 0)}"><fieldset class="form-section"><legend>规则复核</legend>${reviewFields(rule.status,reviewer,rule.review_note,ruleStatuses,!rule.support_reviewed)}<p class="form-note">草案不会自动启用。启用须有已复核支持记录；停用规则保留历史。支持条目变化会将已启用规则退回草案，需重新复核。</p></fieldset><div class="form-footer"><button type="button" data-close="editor">关闭</button><button type="submit" class="primary">保存规则状态</button></div></form>`;
+    return `<div class="pill-line">${badge(rule.status,ruleStatuses)}<b>${escape(rule.label || taxonomyLabel(rule.taxonomy_code))}</b><span class="muted">版本 ${escape(rule.version)}</span></div>
+      <p>${escape(rule.scope?.pair || "不限语言对")} · ${escape(rule.scope?.domain || "未指定领域")}</p>
+      ${field("检查建议",rule.check)}${field("适用边界与限制",rule.limitations)}
+      ${preventions.length ? field("聚合预防建议（来自支持条目）",preventions.join("\n")) : ""}
+      ${models ? `<p class="form-note">相关声明模型（样本数，非错误率）：${escape(models)}</p>` : ""}
+      <div class="help-box">共 ${escape(rule.support_total ?? 0)} 条支持，已复核 ${escape(rule.support_reviewed ?? 0)}；来源报告 ${escape(rule.reported_total ?? 0)}，实测 ${escape(rule.observed_total ?? 0)}，重建示例 ${escape(rule.reconstructed_total ?? 0)}。规则命中只是复核提示，不能直接判错。</div>
+      <form id="knowledge-rule-spec" data-id="${escape(rule.id)}" data-version="${escape(rule.version)}" class="section-gap">
+        <fieldset class="form-section"><legend>工程化改进方案与离线回测</legend>
+          <div class="pill-line">${layerOrder.map(key => `<label class="check"><input type="checkbox" name="mitigation_layers" value="${escape(key)}"${curLayers.has(key) ? " checked" : ""}>${escape(labels[key])}</label>`).join("")}</div>
+          <label>Prompt 约束条款（将导出至 Prompt 护栏包）<textarea name="prompt_guidance" rows="3" maxlength="4000">${escape(rule.prompt_guidance || "")}</textarea></label>
+          <div class="form-grid">
+            <label>确定性检测器（可选）<select name="detector_mode">${options(detectorsMap(),det.mode || "","不配置检测器")}</select></label>
+            ${input("source_pattern","源文正则（源文触发模式）",det.source_pattern,'maxlength="300"')}
+            ${input("target_pattern","目标文正则",det.target_pattern,'maxlength="300"')}
+            <label class="check"><input type="checkbox" name="ignore_case"${det.ignore_case === false ? "" : " checked"}>正则忽略大小写</label>
+            <label class="check"><input type="checkbox" name="invert"${det.invert ? " checked" : ""}>反转正则条件（未命中时报警）</label>
+            <label>残留检测脚本<select name="script">${options({latin_in_target:"目标文中拉丁字母残留",cjk_in_target:"目标文中 CJK 字符残留"},det.script || "latin_in_target",null)}</select></label>
+            ${input("threshold","残留阈值（0.05–0.98）",det.threshold ?? "",'type="number" step="0.001" min="0.05" max="0.98" placeholder="默认：拉丁 0.45 / CJK 0.15"')}
+            ${input("min_chars","最小字符数（残留检测）",det.min_chars ?? 12,'type="number" step="1" min="4" max="500"')}
+          </div>
+          <div class="actions section-gap"><button type="button" data-knowledge-action="dry-run-rule">离线回测当前检测器</button><span class="muted">使用同语对、同领域、同分类的库内句对回测命中与误报</span></div>
+          <div id="rule-dry-run-result" role="status"></div>
+          <div class="form-grid section-gap">${input("reviewer","修订人",reviewer)}${input("review_note","修订说明","更新工程改进规格")}</div>
+          <p class="form-note">已启用规则的工程规格发生变化后会退回草案，需重新审核启用。</p>
+        </fieldset><div class="form-footer"><button type="submit">保存工程规格</button></div>
+      </form>
+      <h3>支持条目</h3>${examples.map(item => `<div class="evidence">${badge(item.entry_type,types())}${badge(item.status,statuses)} <button type="button" data-knowledge-item="${escape(item.id)}">核对条目</button><p>${escape(item.source_text || "")}</p><p>错译：${escape(item.translated_text || "未提供")}</p><p>参考：${escape(item.corrected_text || "未提供")}</p></div>`).join("") || '<p class="muted">没有可展示的示例。</p>'}
+      <h3>来源链接</h3>${(rule.sources || []).map(source => `<p>${sourceLink(typeof source === "string" ? source : source.url || source.source_url,typeof source === "string" ? source : source.title || source.source_title)}</p>`).join("")}
+      <form id="knowledge-rule-review" data-id="${escape(rule.id)}" data-version="${escape(rule.version)}" data-reviewed="${escape(rule.support_reviewed ?? 0)}">
+        <fieldset class="form-section"><legend>规则复核</legend>${reviewFields(rule.status,reviewer,rule.review_note,ruleStatuses,!rule.support_reviewed)}
+          <p class="form-note">草案不会自动启用。启用须有已复核支持记录；停用规则保留历史。支持条目变化会将已启用规则退回草案，需重新复核。</p>
+        </fieldset><div class="form-footer"><button type="button" data-close="editor">关闭</button><button type="submit" class="primary">保存规则状态</button></div>
+      </form>`;
   }
   function observedFormHtml() {
     const codes = Object.fromEntries(taxonomy().map(row => [row.code,taxonomyLabel(row.code)]));
-    return `<form id="knowledge-observed"><fieldset class="form-section"><legend>录入实测 LLM 错译</legend><div class="form-grid">${input("pair","语言对（如 en>zh）","en>zh","required")}${input("domain","领域（如 technical / medical / legal）","technical")}${input("model_reported","出错模型名称与版本","","placeholder=\"如 gpt-5 / claude-4 / deepseek-v3\"")}<label>本地分类<select name="taxonomy_code">${options(codes,"","暂不指定（待映射）")}</select></label></div><label>原文（必填）<textarea name="source_text" rows="3" required></textarea></label><label>错误译文（必填）<textarea name="translated_text" rows="3" required></textarea></label><label>正确译文 / 期望译法（用于规则回测与对比评测）<textarea name="corrected_text" rows="3"></textarea></label><label>错误原因分析<textarea name="explanation" rows="2"></textarea></label><label>预防 / 规则改进建议<textarea name="prevention" rows="2"></textarea></label><label>Prompt / 任务语境（可选）<textarea name="context" rows="2"></textarea></label><p class="form-note">记录归入知识库“实测 LLM 实例”（待复核），不冒充公网网页证据案例。</p></fieldset><div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit" class="primary">保存实测记录</button></div></form>`;
+    return `<form id="knowledge-observed"><fieldset class="form-section"><legend>录入实测 LLM 错译</legend>
+      <div class="form-grid">${input("pair","语言对（如 en>zh）","en>zh",'required maxlength="40"')}
+        ${input("domain","领域（如 technical / medical / legal）","technical",'maxlength="100"')}
+        ${input("model_reported","出错模型名称与版本","",'maxlength="200" placeholder="未披露时留空"')}
+        <label>本地分类<select name="taxonomy_code">${options(codes,"","暂不指定（待映射）")}</select></label>
+        ${input("source_title","来源 / 评测名称","",'maxlength="300"')}
+        ${input("severity_original","原记录声明的严重度","",'maxlength="40" placeholder="未提供时留空"')}
+      </div>
+      <label>原文（必填）<textarea name="source_text" rows="3" minlength="2" maxlength="12000" required></textarea></label>
+      <label>错误译文（必填）<textarea name="translated_text" rows="3" minlength="2" maxlength="12000" required></textarea></label>
+      <label>正确译文 / 期望译法（用于规则回测与对比评测）<textarea name="corrected_text" rows="3" maxlength="12000"></textarea></label>
+      <label>错误原因分析<textarea name="explanation" rows="2" maxlength="6000"></textarea></label>
+      <label>预防 / 规则改进建议<textarea name="prevention" rows="2" maxlength="6000"></textarea></label>
+      <label>Prompt / 任务语境（可选）<textarea name="context" rows="2" maxlength="4000"></textarea></label>
+      <p class="form-note">实测记录以待复核状态进入知识库。</p></fieldset>
+      <div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit" class="primary">保存实测记录</button></div></form>`;
   }
   function dryRunHtml(report) {
     const pct = v => v === null || v === undefined ? "—" : `${(v * 100).toFixed(1)}%`;
     return `<div class="evidence"><strong>离线回测结果</strong><p>评估错译 ${escape(report.evaluated_bad)} 条：命中 ${escape(report.caught_errors)} · 漏报 ${escape(report.missed_errors)}（召回线索 ${escape(pct(report.recall_hint))}）</p><p>评估正译 ${escape(report.evaluated_good)} 条：误报 ${escape(report.false_positives)}（精确率线索 ${escape(pct(report.precision_hint))}）</p><p class="form-note">${escape(report.honesty || "")}</p>${(report.false_positive_samples || []).length ? `<details><summary>误报样例（${escape(report.false_positive_samples.length)}）</summary>${report.false_positive_samples.map(s => `<p>原文：${escape(s.source_text)} → 正译：${escape(s.corrected_text)}</p>`).join("")}</details>` : ""}</div>`;
   }
-  function detectorFromForm(form) {
-    const data = new FormData(form);
+  function detectorFromForm(data) {
     const mode = String(data.get("detector_mode") || "").trim();
     if (!mode) return null;
     const det = {mode};
-    if (mode === "regex_target") {
+    if (mode === "regex_target" || mode === "regex_source_target") {
       det.target_pattern = String(data.get("target_pattern") || "").trim();
+      det.ignore_case = data.has("ignore_case");
       det.invert = data.has("invert");
-    } else if (mode === "regex_source_target") {
-      det.source_pattern = String(data.get("source_pattern") || "").trim();
-      det.target_pattern = String(data.get("target_pattern") || "").trim();
-      det.invert = data.has("invert");
+      if (mode === "regex_source_target") det.source_pattern = String(data.get("source_pattern") || "").trim();
     } else if (mode === "untranslated_ratio") {
       det.script = String(data.get("script") || "latin_in_target");
-      det.threshold = Number(data.get("threshold") || 0.45);
+      if (data.get("threshold")) det.threshold = Number(data.get("threshold"));
+      if (data.get("min_chars")) det.min_chars = Number(data.get("min_chars"));
     }
     return det;
   }
@@ -333,7 +407,7 @@ const TEKnowledge = (() => {
       } finally { state.exporting = false; button.disabled = false; }
       return true;
     }
-    if ((d.knowledgeTab || d.knowledgeRulePage || d.knowledgePage || ["reset","reset-rules","reset-taxonomy"].includes(d.knowledgeAction)) && ctx.discardFilters?.() === false) return true;
+    if ((d.knowledgeTab || d.knowledgeRulePage || d.knowledgePage || ["reset","reset-rules","reset-taxonomy","reset-analytics"].includes(d.knowledgeAction)) && ctx.discardFilters?.() === false) return true;
     if (d.knowledgeTab || d.knowledgeRulePage || d.knowledgePage || d.knowledgePair || d.knowledgeAction) cancelDetails();
     if (d.knowledgeTab) { state.tab = ["items","rules","analytics","overview","taxonomy"].includes(d.knowledgeTab) ? d.knowledgeTab : "items"; await ctx.refresh(); return true; }
     if (d.knowledgeRulePage) { state.rulePage = Math.max(1,state.rulePage + Number(d.knowledgeRulePage)); await ctx.refresh(); return true; }
@@ -352,12 +426,20 @@ const TEKnowledge = (() => {
     else if (action === "reset-taxonomy") { state.taxonomyQuery = ""; await ctx.refresh(); }
     else if (action === "add-observed") { openEditor(ctx,"录入实测 LLM 错译",observedFormHtml()); }
     else if (action === "dry-run-rule") {
-      const form = document.querySelector("#knowledge-rule-spec");
-      const detector = form ? detectorFromForm(form) : null;
-      const report = await ctx.api(`/api/knowledge/rules/${encodeURIComponent(d.ruleId || "")}/dry-run`,"POST",{detector});
-      const box = document.querySelector("#rule-dry-run-result");
-      if (box) box.innerHTML = dryRunHtml(report);
-      ctx.notice?.(`离线回测完成：命中错译 ${report.caught_errors}/${report.evaluated_bad}，误报正译 ${report.false_positives}/${report.evaluated_good}。`);
+      const form = button.closest("form"), detector = detectorFromForm(new FormData(form));
+      if (!detector) throw new Error("请先选择要回测的检测器。");
+      const box = form.querySelector("#rule-dry-run-result"), serial = detailSerial, edits = form.dataset.editRevision;
+      const current = () => serial === detailSerial && form.isConnected !== false && edits === form.dataset.editRevision;
+      button.disabled = true; box.textContent = "正在回测当前检测器…";
+      try {
+        const report = await ctx.api(`/api/knowledge/rules/${encodeURIComponent(form.dataset.id)}/dry-run`,"POST",{detector});
+        if (current()) {
+          box.innerHTML = dryRunHtml(report);
+          ctx.notice?.(`离线回测完成：命中错译 ${report.caught_errors}/${report.evaluated_bad}，误报正译 ${report.false_positives}/${report.evaluated_good}。`);
+        }
+      } catch (error) {
+        if (current()) { box.textContent = error.message; throw error; }
+      } finally { button.disabled = false; }
     }
     else if (action === "source-plan-rules" || action === "source-plan-llm") {
       const result = await ctx.api("/api/knowledge/source-plan","POST",{use_llm:action === "source-plan-llm"});
@@ -370,9 +452,13 @@ const TEKnowledge = (() => {
     else if (action === "import") { state.preview = null; openEditor(ctx,"导入研究工作簿",importHtml()); }
     else if (action === "commit-import") {
       if (!d.previewId || state.preview?.preview_id !== d.previewId) throw new Error("导入预览已失效，请重新预览。");
-      const result = await ctx.api(`/api/knowledge/import/${encodeURIComponent(d.previewId)}/commit`,"POST",{});
-      state.preview = null;
-      await finish(ctx,`导入已完成：新增 ${result.inserted ?? result.imported ?? 0} 条，合并 ${result.merged ?? 0} 条。条目需复核后使用。`);
+      const checkEditor = ctx.trackEditor?.(button);
+      button.disabled = true;
+      try {
+        const result = await ctx.api(`/api/knowledge/import/${encodeURIComponent(d.previewId)}/commit`,"POST",{});
+        if (state.preview?.preview_id === d.previewId) state.preview = null;
+        await finish(ctx,`导入已完成：新增 ${result.inserted ?? result.imported ?? 0} 条，合并 ${result.merged ?? 0} 条。条目需复核后使用。`,checkEditor);
+      } finally { button.disabled = false; }
     } else return false;
     return true;
   }
@@ -380,6 +466,7 @@ const TEKnowledge = (() => {
     if (!form.id.startsWith("knowledge-")) return false;
     cancelDetails();
     const data = new FormData(form);
+    const checkEditor = ctx.trackEditor?.(form);
     if (form.id === "knowledge-filters") {
       state.filters = Object.fromEntries(["q","entry_type","status","pair","domain","taxonomy_code"].map(key => [key,String(data.get(key) || "").trim()])); state.page = 1;
       clearFilterDraft();
@@ -387,11 +474,12 @@ const TEKnowledge = (() => {
     } else if (form.id === "knowledge-rule-filters") {
       state.ruleFilters = Object.fromEntries(["q","status","pair","taxonomy_code"].map(key => [key,String(data.get(key) || "").trim()])); state.rulePage = 1; clearFilterDraft(); await ctx.refresh();
     } else if (form.id === "knowledge-analytics-filters") {
-      state.analyticsFilters = Object.fromEntries(["scope","pair","domain","origin"].map(key => [key,String(data.get(key) || "").trim()])); await ctx.refresh();
+      state.analyticsFilters = Object.fromEntries(["scope","pair","domain","origin"].map(key => [key,String(data.get(key) || "").trim()]));
+      clearFilterDraft(); await ctx.refresh();
     } else if (form.id === "knowledge-observed") {
-      const payload = Object.fromEntries(["pair","domain","model_reported","taxonomy_code","source_text","translated_text","corrected_text","explanation","prevention","context"].map(key => [key,String(data.get(key) || "").trim()]));
+      const payload = Object.fromEntries(["pair","domain","model_reported","taxonomy_code","source_text","translated_text","corrected_text","explanation","prevention","context","source_title","severity_original"].map(key => [key,String(data.get(key) || "").trim()]));
       const result = await ctx.api("/api/knowledge/observed","POST",payload);
-      await finish(ctx,result.inserted ? "实测 LLM 错译已录入（待复核）并触发规则整理。" : "同原文记录已合并为新来源变体并触发整理。");
+      await finish(ctx,result.inserted ? "实测 LLM 错译已录入（待复核）。" : "实测记录已归入同原文条目，重复内容只保留一次。",checkEditor);
     } else if (form.id === "knowledge-rule-spec") {
       const payload = {
         version: Number(form.dataset.version),
@@ -399,33 +487,36 @@ const TEKnowledge = (() => {
         review_note: String(data.get("review_note") || "").trim(),
         mitigation_layers: data.getAll("mitigation_layers").map(v => String(v)),
         prompt_guidance: String(data.get("prompt_guidance") || "").trim(),
-        detector: detectorFromForm(form),
+        detector: detectorFromForm(data),
       };
       if (!payload.reviewer || !payload.review_note) throw new Error("保存工程规格前请填写修订人和修订说明。");
+      const saved = await ctx.api(`/api/knowledge/rules/${encodeURIComponent(form.dataset.id)}/spec`,"PUT",payload);
       ctx.rememberReviewer?.(payload.reviewer);
-      await ctx.api(`/api/knowledge/rules/${encodeURIComponent(form.dataset.id)}/spec`,"PUT",payload);
-      await finish(ctx,"规则工程规格已保存；若原规则为已启用，已自动退回草案待复核。");
+      await finish(ctx,saved.version === payload.version ? "工程规格未变化，已保留当前规则状态。" : "规则工程规格已保存。",checkEditor,saved);
     } else if (form.id === "knowledge-taxonomy-filters") {
       state.taxonomyQuery = String(data.get("q") || "").trim(); clearFilterDraft(); await ctx.refresh();
     } else if (form.id === "knowledge-review" || form.id === "knowledge-rule-review") {
       const kind = form.id === "knowledge-review" ? "items" : "rules";
       const payload = reviewPayload(form);
-      ctx.rememberReviewer?.(payload.reviewer);
       const result = await ctx.api(`/api/knowledge/${kind}/${encodeURIComponent(form.dataset.id)}`,"PUT",payload);
+      ctx.rememberReviewer?.(payload.reviewer);
       const saved = result.item || result.rule || result;
-      await finish(ctx,kind === "items" && payload.status === "reviewed" && saved.status === "pending" && saved.require_second_review ? "首审已记录，仍需另一位复核人完成复核。" : "复核已保存，历史记录已保留。");
+      await finish(ctx,kind === "items" && payload.status === "reviewed" && saved.status === "pending" && saved.require_second_review ? "首审已记录，仍需另一位复核人完成复核。" : "复核已保存，历史记录已保留。",checkEditor,saved);
     } else if (form.id === "knowledge-settings") {
       const settings = {enabled:data.has("enabled"),interval_minutes:Number(data.get("interval_minutes")),pair_target:Number(data.get("pair_target"))};
       if (!Number.isInteger(settings.interval_minutes) || settings.interval_minutes < 15 || settings.interval_minutes > 525600 || !Number.isInteger(settings.pair_target) || settings.pair_target < 1 || settings.pair_target > 100000) throw new Error("整理间隔或覆盖目标超出允许范围。");
-      await ctx.api("/api/knowledge/settings","PUT",settings); await finish(ctx,"持续整理设置已保存。");
+      await ctx.api("/api/knowledge/settings","PUT",settings); await finish(ctx,"持续整理设置已保存。",checkEditor);
     } else if (form.id === "knowledge-gap-plan") {
       const result = await ctx.api("/api/knowledge/coverage-plan","POST",{pair:String(data.get("pair") || ""),use_llm:data.get("use_llm") === "true"});
-      await finish(ctx,`已创建手动采集计划${(result.plan || result).name ? `“${(result.plan || result).name}”` : ""}，请到采集计划检查来源、预算和范围后运行。`);
+      await finish(ctx,`已创建手动采集计划${(result.plan || result).name ? `“${(result.plan || result).name}”` : ""}，请到采集计划检查来源、预算和范围后运行。`,checkEditor);
     } else if (form.id === "knowledge-import") {
       const file = form.querySelector('input[name="workbook"]').files[0];
       if (!file || !/\.(xlsx|csv|jsonl)$/i.test(file.name)) throw new Error("请选择 .xlsx 工作簿、UTF-8 .csv 或 UTF-8 .jsonl 文件。");
       if (file.size > 20 * 1024 * 1024) throw new Error("文件最多 20 MB，请拆分后导入。");
       const preview = await ctx.api("/api/knowledge/import/preview","POST",{filename:file.name,content_base64:await readFile(file)});
+      const owner = checkEditor?.();
+      if (owner === "replaced") return true;
+      if (owner === "edited") { ctx.notice?.("所选文件已更改，请重新预览。"); return true; }
       state.preview = preview; closeEditor(ctx); openEditor(ctx,"核对导入预览",previewHtml(preview));
     } else return false;
     return true;
