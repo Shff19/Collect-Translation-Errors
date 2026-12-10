@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -243,6 +244,167 @@ class V120LLMRulesTests(unittest.TestCase):
         self.assertEqual(items[0]["taxonomy_code"], "accuracy.negation_logic")
         self.assertEqual(items[0]["model_reported"], "deepseek-v3-test")
         self.assertEqual(items[0]["status"], "pending")
+
+    def test_observation_retry_preserves_approval_and_high_risk_variant_requires_second_signature(self):
+        knowledge = self.app.state.knowledge
+        item = self._add_observed()["item"]
+        reviewed = knowledge.review("knowledge_item", item["id"], item["version"], "reviewed", "Alice", "核对实测")
+        rule = self.app.state.store.all("knowledge_rule")[0]
+        active = knowledge.review("knowledge_rule", rule["id"], rule["version"], "active", "Alice", "启用")
+        self.assertEqual(self._add_observed()["item"], reviewed)
+        self.assertEqual(self.app.state.store.get("knowledge_rule", rule["id"]), active)
+        unchanged_spec = knowledge.update_rule_spec(rule["id"], active["version"], "Alice", "重复保存",
+                                                   active["mitigation_layers"], active["prompt_guidance"], active["detector"])
+        self.assertEqual(unchanged_spec, active)
+
+        variant = dict(domain="medical", severity_original="严重", source_title="第二次评测", context="另一任务",
+                       model_reported="第二个模型", prevention="对照原数字", translated_text="另一个输出")
+        merged = self._add_observed(**variant)["item"]
+        self.assertEqual(merged["status"], "pending")
+        self.assertTrue(merged["require_second_review"])
+        self.assertEqual(merged["reviews"], reviewed["reviews"])
+        self.assertEqual(merged["translated_text"], item["translated_text"])
+        self.assertEqual({k: merged["sources"][-1][k] for k in variant}, variant)
+        self.assertEqual(knowledge.query({"q": variant["context"]})["total"], 1)
+        self.assertEqual(self._add_observed(**variant)["item"], merged)
+        self.assertEqual(self.app.state.store.get("knowledge_rule", rule["id"])["status"], "draft")
+        repeat = knowledge.review("knowledge_item", item["id"], merged["version"], "reviewed", " ALICE ", "首审确认")
+        self.assertEqual(repeat["status"], "pending")
+        second = knowledge.review("knowledge_item", item["id"], repeat["version"], "reviewed", "Bob", "独立复核")
+        self.assertEqual(second["status"], "reviewed")
+
+    def test_retry_of_legacy_observation_only_uses_metadata_known_for_that_source(self):
+        store = self.app.state.store
+        primary = self._add_observed()["item"]
+        merged = self._add_observed(translated_text="另一译法", context="另一任务")["item"]
+        for source in merged["sources"]:
+            for key in ("source_title", "taxonomy_code", "context", "prevention", "severity_original"):
+                source.pop(key)
+        store.put("knowledge_item", merged)
+        self.assertEqual(self._add_observed()["item"], merged)
+        current = self._add_observed(translated_text="另一译法", context=primary["context"])["item"]
+        self.assertEqual(len(current["sources"]), 3)
+        self.assertNotIn("context", current["sources"][1])
+        self.assertEqual(self._add_observed(translated_text="另一译法", context=primary["context"])["item"], current)
+
+    def test_failed_organization_rolls_back_import_and_preview_remains_retryable(self):
+        knowledge = self.app.state.knowledge
+        preview = knowledge.preview(b'{"source":"Keep dry","hypothesis":"Wet","taxonomy_code":"accuracy.omission"}', "log.jsonl")
+        with patch.object(knowledge, "_build_rules", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                knowledge.commit(preview["preview_id"])
+        self.assertEqual(self.app.state.store.all("knowledge_item"), [])
+        self.assertFalse(self.app.state.store.get("knowledge_preview", preview["preview_id"])["committed"])
+        result = knowledge.commit(preview["preview_id"])
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(knowledge.commit(preview["preview_id"]), result)
+        self.assertEqual(len(self.app.state.store.all("knowledge_rule")), 1)
+
+    def test_dry_run_domains_batch_and_custom_scope(self):
+        knowledge = self.app.state.knowledge
+        for domain in ("technical", "legal"):
+            self._add_observed(domain=domain, source_text=f"Value 10 in {domain}")
+        rules = self.app.state.store.all("knowledge_rule")
+        detector = {"mode": "number_mismatch"}
+        expected = {}
+        for rule in rules:
+            knowledge.update_rule_spec(rule["id"], rule["version"], "Alice", "对照数字", detector=detector)
+            report = knowledge.dry_run_rule(rule["id"])
+            self.assertEqual(report["evaluated_bad"], 1)
+            self.assertEqual(report["scope"]["domain"], rule["scope"]["domain"])
+            self.assertIn(rule["scope"]["domain"], report["caught_samples"][0]["source_text"])
+            expected[rule["id"]] = report
+        self.assertEqual(knowledge.dry_run_rule(detector=detector, pair="EN>ZH")["evaluated_bad"], 2)
+        self.assertEqual(knowledge.dry_run_rule(detector=detector, only_reviewed=True)["evaluated_bad"], 0)
+        with patch.object(knowledge, "_evaluation_items", wraps=knowledge._evaluation_items) as scan:
+            package = self.client.get("/api/knowledge/rules/export.rule-spec?with_dry_run=true").json()
+            self.assertEqual(scan.call_count, 1)
+        for rule in package["rules"]:
+            summary = rule["dry_run_summary"]
+            self.assertEqual(summary, {k: expected[rule["id"]][k] for k in summary})
+        # Older rules may omit some scope fields. A missing domain is a wildcard;
+        # an explicit empty domain matches only unlabelled items.
+        legacy = [{"id": str(i), "scope": scope, "detector": detector} for i, scope in
+                  enumerate(({}, {"domain": "legal"}, {"pair": "EN>ZH", "domain": ""}))]
+        with patch.object(knowledge, "_evaluation_items", wraps=knowledge._evaluation_items) as scan:
+            summaries = knowledge.rule_dry_run_summaries(legacy)
+            self.assertEqual(scan.call_count, 1)
+        self.assertEqual([summaries[r["id"]]["evaluated_bad"] for r in legacy], [2, 1, 0])
+        # Import preserves unparsed/multilingual language labels, including accents.
+        for pair in ("ÉDITION↔ZH", "édition↔ZH"):
+            self.app.state.store.put("knowledge_item", {"pair": pair, "domain": "", "entry_type": "reported",
+                                      "status": "pending", "source_text": "Value 1", "translated_text": "Value 2"})
+        label = "Édition↔zh"
+        single = knowledge.dry_run_rule(detector=detector, pair=label)
+        with_legacy = knowledge.rule_dry_run_summaries([*legacy, {"id": "accent", "scope": {"pair": label}, "detector": detector}])
+        self.assertEqual(single["evaluated_bad"], 1)
+        self.assertEqual(with_legacy["accent"]["evaluated_bad"], single["evaluated_bad"])
+
+    def test_matrix_applies_origin_and_review_filters_without_inferring_model_attribution(self):
+        store = self.app.state.store
+        item = {"pair": "en>zh", "domain": "technical", "taxonomy_code": "accuracy.omission", "status": "reviewed"}
+        with store.connect(True) as conn:
+            for kind, model, changes in [
+                ("observed", "Test LLM", {}), ("reported", "未知", {}), ("reported", "Named system", {}),
+                ("reconstructed", "Example only", {}), ("pattern", "Research only", {}),
+                ("observed", "Pending model", {"status": "pending", "domain": "other"}),
+                ("reported", "", {"source_case_id": "case-mt"}),
+                ("reported", "Private", {"instance_kind": "production"}),
+            ]:
+                store._put(conn, "knowledge_item", {**item, "entry_type": kind, "model_reported": model, **changes})
+            for domain in ("technical", "other"):
+                store._put(conn, "knowledge_rule", {"scope": {"pair": "en>zh", "domain": domain},
+                           "taxonomy_code": "accuracy.omission", "status": "draft"})
+            store._put(conn, "case", {"id": "case-mt", "status": "verified", "translation_origin": "mt"})
+            store._put(conn, "case", {"status": "pending", "translation_origin": "ai"})
+        path = "/api/analytics/matrix?scope=reviewed"
+        reviewed = self.client.get(path).json()
+        self.assertEqual({r["model"] for r in reviewed["model_matrix"]}, {"Test LLM", "Named system"})
+        self.assertEqual(reviewed["summary"]["rules_total"], 1)
+        self.assertEqual(sum(r["total"] for r in reviewed["origin_breakdown"]), 1)
+        for origin, n in (("ai", 1), ("unknown", 4), ("mt", 1), ("human", 0)):
+            scoped = self.client.get(path + "&origin=" + origin).json()
+            self.assertEqual(scoped["summary"]["items_total"], n, origin)
+            self.assertEqual(sum(r["total"] for r in scoped["origin_breakdown"]), int(origin == "mt"))
+
+    def test_gap_ranking_includes_groups_below_top_25_hotspots(self):
+        store = self.app.state.store
+        with store.connect(True) as conn:
+            for n in range(26):
+                scope = {"pair": "en>zh", "domain": f"domain-{n:02}"}
+                body = {**scope, "entry_type": "observed", "status": "reviewed", "taxonomy_code": "accuracy.omission"}
+                store._put(conn, "knowledge_item", body)
+                if n < 25:
+                    store._put(conn, "knowledge_item", body)
+                    store._put(conn, "knowledge_rule", {"scope": scope, "taxonomy_code": body["taxonomy_code"],
+                               "status": "active", "prompt_guidance": "逐项核对"})
+        matrix = self.client.get("/api/analytics/matrix").json()
+        self.assertEqual(len(matrix["hotspots"]), 25)
+        self.assertEqual([r["domain"] for r in matrix["rule_gaps"]], ["domain-25"])
+
+    def test_compact_lists_keep_scope_and_detail_keeps_original_provenance(self):
+        item = self._add_observed()["item"]
+        full = self.client.get("/api/knowledge/items", params={"q": item["source_text"]}).json()
+        brief = self.client.get("/api/knowledge/items", params={"q": item["source_text"], "compact": True}).json()
+        self.assertEqual(brief["total"], full["total"])
+        self.assertEqual(brief["items"][0]["id"], item["id"])
+        self.assertNotIn("sources", brief["items"][0])
+        self.assertEqual(self.client.get("/api/knowledge/items/" + item["id"]).json()["sources"], item["sources"])
+        rules = self.client.get("/api/knowledge/rules?compact=true").json()["items"]
+        self.assertNotIn("support_ids", rules[0])
+        self.assertEqual(self.client.get("/api/knowledge/rules/" + rules[0]["id"]).json()["support_ids"], [item["id"]])
+        self.assertEqual(self.client.get("/api/knowledge/dashboard?compact=true").json()["rules"], [])
+        self.assertEqual(len(self.client.get("/api/knowledge/dashboard").json()["rules"]), 1)
+
+    def test_eval_pairs_never_reintroduces_an_excluded_case_from_its_projection(self):
+        store = self.app.state.store
+        base = {"pair": "en>zh", "status": "reviewed", "entry_type": "reported",
+                "source_text": "Old source", "translated_text": "Wrong", "corrected_text": "Right"}
+        store.put("knowledge_item", {**base, "source_case_id": "out-of-scope-case"})
+        store.put("knowledge_item", {**base, "instance_kind": "production"})
+        independent = store.put("knowledge_item", {**base, "entry_type": "observed", "source_text": "Independent sample"})
+        response = self.client.get("/api/export/eval-pairs?case_ids=selected-case&include_knowledge=true")
+        self.assertEqual([json.loads(line)["id"] for line in response.text.splitlines()], [independent["id"]])
 
 
 if __name__ == "__main__":

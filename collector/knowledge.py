@@ -7,7 +7,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
-from .rules_engine import DETECTOR_MODES, dry_run_detector, validate_detector
+from .rules_engine import DetectorEvaluation, dry_run_detector, validate_detector
 from .schema import Plan, normalized, now
 from .store import Conflict, Missing, encode
 from .taxonomy import MITIGATION_LAYERS, TAXONOMY, classify, classify_case, recommended_layers
@@ -28,7 +28,19 @@ _KNOWLEDGE_SEARCH_FIELDS = (
 _KNOWLEDGE_SOURCE_FIELDS = (
     "source_text", "translated_text", "corrected_text", "explanation", "source_title",
     "source_url", "external_id", "file", "sheet", "error_l1", "error_l2", "domain", "model_reported",
+    "context", "prevention", "severity_original", "taxonomy_code",
 )
+_ITEM_LIST_FIELDS = (
+    "id", "status", "entry_type", "pair", "source_lang", "target_lang", "domain", "source_text",
+    "source_title", "translated_text", "taxonomy_code", "explanation", "unmapped", "require_second_review", "conflicting_sources",
+)
+_RULE_LIST_FIELDS = (
+    "id", "status", "scope", "taxonomy_code", "label", "check", "limitations", "prompt_guidance",
+    "mitigation_layers", "detector", "support_total", "support_reviewed", "reported_total", "observed_total", "reconstructed_total",
+)
+# SQLite's built-in lower() folds ASCII only. Imported nonstandard pair labels
+# are preserved verbatim, so batch routing must use that same comparison.
+_SQLITE_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 def digest(value):
@@ -38,6 +50,17 @@ def digest(value):
 def family(text):
     """A diversity hint: number substitutions do not constitute new phenomena."""
     return re.sub(r"\d+(?:[.,]\d+)*", "#", normalized(text).casefold())
+
+
+def _reviewers_this_round(reviews):
+    approved = set()
+    for review in reversed(reviews):
+        if review.get("requested_status") in ("pending", "deprecated"):
+            break
+        name = normalized(review.get("reviewer") or "").casefold()
+        if name and review.get("requested_status") == "reviewed":
+            approved.add(name)
+    return approved
 
 
 class Knowledge:
@@ -79,17 +102,18 @@ class Knowledge:
             item["pair"] = raw.get("pair") or raw.get("source_lang", "unknown") + ">" + raw.get("target_lang", "unknown")
             item["require_second_review"] = self.high_risk(item)
             items.append(item)
-        with self.store.connect(True) as conn:
-            # Drop abandoned previews so uploaded workbook contents do not persist indefinitely.
-            conn.execute("DELETE FROM records WHERE kind='knowledge_preview' AND json_extract(body,'$.committed')=0 AND json_extract(body,'$.expires')<?", [now()])
-            existing = {row[0] for row in conn.execute("SELECT fingerprint FROM records WHERE kind='knowledge_item'")}
-        keys = [self.import_key(item) for item in items]
+        keys = {self.import_key(item) for item in items}
         summary = {**parsed.get("summary", {}), "valid": len(items), "invalid": len(parsed.get("errors", [])),
                    "entry_types": dict(Counter(item["entry_type"] for item in items)),
-                   "duplicates": len(keys) - len(set(keys) - existing), "unmapped": sum(item["unmapped"] for item in items),
-                   "file": filename, "file_sha256": hashlib.sha256(content).hexdigest()}
-        saved = self.store.put("knowledge_preview", {"file": filename, "items": items, "summary": summary,
-            "errors": parsed.get("errors", []), "committed": False, "expires": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(timespec="seconds")})
+                   "unmapped": sum(item["unmapped"] for item in items)}
+        with self.store.connect(True) as conn:
+            # Drop abandoned previews and look up only keys present in this upload.
+            conn.execute("DELETE FROM records WHERE kind='knowledge_preview' AND json_extract(body,'$.committed')=0 AND json_extract(body,'$.expires')<?", [now()])
+            existing = conn.execute("""SELECT count(*) FROM records WHERE kind='knowledge_item'
+                AND fingerprint IN (SELECT value FROM json_each(?))""", [encode(list(keys))]).fetchone()[0]
+            summary["duplicates"] = len(items) - len(keys) + existing
+            saved = self.store._put(conn, "knowledge_preview", {"file": filename, "items": items, "summary": summary,
+                "errors": parsed.get("errors", []), "committed": False, "expires": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(timespec="seconds")})
         return {"preview_id": saved["id"], "summary": summary, "errors": saved["errors"][:100], "samples": items[:8], "can_commit": bool(items)}
 
     @staticmethod
@@ -100,8 +124,38 @@ class Knowledge:
 
     @staticmethod
     def high_risk(item):
-        return bool(re.search("医疗|医药|健康|法律|合同|金融|财会|安全|专利", item.get("domain", ""))
-                    and item.get("severity_original", "") in ("致命", "严重"))
+        domain = item.get("domain") or ""
+        severity = (item.get("severity_original") or "").strip().casefold()
+        return severity in ("致命", "严重", "fatal", "critical", "severe") and bool(re.search(
+            r"医疗|医药|健康|法律|合同|金融|财会|安全|专利|\b(?:medical|healthcare|legal|financial|finance|safety|patents?|contracts?)\b",
+            domain, re.I))
+
+    def _append_source(self, conn, body, key, source):
+        """Keep the reviewed primary, while applying the same risk gates to every intake path."""
+        sources = body.setdefault("sources", [])
+        sources.append(source)
+        body["version"] += 1
+        body["require_second_review"] = bool(body.get("require_second_review") or self.high_risk(source))
+        if (body["require_second_review"] and body.get("status") == "reviewed"
+                and len(_reviewers_this_round(body.get("reviews") or [])) < 2):
+            body["status"] = "pending"
+        fields = ("entry_type", "translated_text", "corrected_text", "error_l2")
+        body["conflicting_sources"] = len({tuple(s.get(k) for k in fields) for s in sources}) > 1
+        return self.store._put(conn, "knowledge_item", body, key)
+
+    @staticmethod
+    def _has_observation(body, candidate):
+        for index, source in enumerate(body.get("sources", [])):
+            if "recorded_at" not in source:
+                continue
+            # Earlier manual entries kept context and severity only on the primary.
+            # Do not borrow that metadata for a secondary source or a revised primary.
+            if (index == 0 and "severity_original" not in source and body.get("intake_version") == "observed-v1"
+                    and not body.get("reviews") and not body.get("classification_history")):
+                source = {**body, **source}
+            if all(source.get(key) == value for key, value in candidate.items()):
+                return True
+        return False
 
     def add_observed(self, data: dict):
         """Record a self-observed LLM translation error into the knowledge layer (never a web-grounded case)."""
@@ -150,8 +204,8 @@ class Knowledge:
             "prevention": prevention,
             "context": context,
             "model_reported": model_reported,
-            "error_l1": classification.get("dimension", ""),
-            "error_l2": classification.get("label", ""),
+            "error_l1": data.get("error_l1") or (classification["dimension"] if code else ""),
+            "error_l2": data.get("error_l2") or (classification["label"] if code else ""),
             "source_title": str(data.get("source_title") or "").strip() or "本地实测 LLM 错译记录",
             "source_url": "",
             "citation_kind": "实测 LLM 观察记录",
@@ -165,36 +219,23 @@ class Knowledge:
         }
         item["require_second_review"] = self.high_risk(item)
         key = self.import_key(item)
-        source_entry = {
-            "entry_type": "observed",
-            "source_text": source_text,
-            "translated_text": translated_text,
-            "corrected_text": corrected_text,
-            "explanation": explanation,
-            "model_reported": model_reported,
-            "domain": domain,
-            "error_l1": item["error_l1"],
-            "error_l2": item["error_l2"],
-            "citation_kind": "实测 LLM 观察记录",
-            "recorded_at": now(),
-        }
+        source_entry = {k: item[k] for k in (
+            "entry_type", "source_text", "translated_text", "corrected_text", "explanation",
+            "model_reported", "domain", "error_l1", "error_l2", "citation_kind", "source_title",
+            "taxonomy_code", "context", "prevention", "severity_original",
+        )}
         with self.store.connect(True) as conn:
             row = conn.execute("SELECT body FROM records WHERE kind='knowledge_item' AND fingerprint=?", [key]).fetchone()
             if row:
                 body = json.loads(row[0])
-                sources = body.setdefault("sources", [])
-                sources.append(source_entry)
-                body["version"] += 1
-                body["require_second_review"] = body.get("require_second_review", False) or item["require_second_review"]
-                body["conflicting_sources"] = len({digest([s.get("entry_type"), s.get("translated_text"), s.get("corrected_text"), s.get("error_l2")]) for s in sources}) > 1
-                saved = self.store._put(conn, "knowledge_item", body, key)
-                inserted = False
+                if self._has_observation(body, source_entry):
+                    return {"item": body, "inserted": False}
+                saved = self._append_source(conn, body, key, {**source_entry, "recorded_at": now()})
             else:
-                body = {**item, "sources": [source_entry], "conflicting_sources": False}
+                body = {**item, "sources": [{**source_entry, "recorded_at": now()}], "conflicting_sources": False}
                 saved = self.store._put(conn, "knowledge_item", body, key)
-                inserted = True
-        self.organize()
-        return {"item": saved, "inserted": inserted}
+            self._organize(conn)
+            return {"item": self.store.get("knowledge_item", saved["id"], conn), "inserted": row is None}
 
     def commit(self, identifier):
         with self.store.connect(True) as conn:
@@ -218,22 +259,7 @@ class Knowledge:
                     sources = body.setdefault("sources", [])
                     identity = (source.get("file_sha256"), source.get("sheet"), source.get("row"))
                     if not any((s.get("file_sha256"), s.get("sheet"), s.get("row")) == identity for s in sources):
-                        sources.append(source)
-                        body["version"] += 1
-                        body["require_second_review"] = body.get("require_second_review", False) or self.high_risk(item)
-                        if body.get("require_second_review") and body.get("status") == "reviewed":
-                            reviews = body.get("reviews") or []
-                            reset = max((idx + 1 for idx, r in enumerate(reviews) if r.get("requested_status") in ("pending", "deprecated")), default=0)
-                            approved = {
-                                str(r.get("reviewer") or "").casefold()
-                                for r in reviews[reset:]
-                                if r.get("requested_status") == "reviewed" and str(r.get("reviewer") or "").strip()
-                            }
-                            if len(approved) < 2:
-                                body["status"] = "pending"
-                        body["conflicting_sources"] = len({digest([s.get("entry_type"), s.get("translated_text"), s.get("corrected_text"), s.get("error_l2")]) for s in sources}) > 1
-                        # Never overwrite human decisions when a new file agrees or conflicts.
-                        self.store._put(conn, "knowledge_item", body, key)
+                        self._append_source(conn, body, key, source)
                     merged += 1
                 else:
                     body = {**item, "sources": [source], "import_id": identifier, "evidence_verified": False,
@@ -244,10 +270,10 @@ class Knowledge:
             preview.update(committed=True, result=result, items=[])
             self.store._put(conn, "knowledge_preview", preview)
             self.store._put(conn, "knowledge_import", {**result, "summary": preview["summary"], "errors": preview["errors"]})
-        self.organize()
+            self._organize(conn)
         return result
 
-    def query(self, filters=None, page=1, page_size=30, all_rows=False):
+    def query(self, filters=None, page=1, page_size=30, all_rows=False, *, conn=None, compact=False):
         filters = filters or {}
         clauses, values = ["kind='knowledge_item'"], []
         for field in ("entry_type", "status", "taxonomy_code"):
@@ -272,25 +298,21 @@ class Knowledge:
             )
             clauses.append("(" + " OR ".join(matches) + ")")
             values.extend([filters["q"]] * (len(_KNOWLEDGE_SEARCH_FIELDS) + len(_KNOWLEDGE_SOURCE_FIELDS)))
-        with self.store.connect() as conn:
-            where = " AND ".join(clauses)
-            total = conn.execute("SELECT count(*) FROM records WHERE " + where, values).fetchone()[0]
-            sql = "SELECT body FROM records WHERE " + where + " ORDER BY created DESC,rowid DESC"
-            args = list(values)
-            if not all_rows:
-                sql += " LIMIT ? OFFSET ?"
-                args += [page_size, (page - 1) * page_size]
-            items = [json.loads(row[0]) for row in conn.execute(sql, args)]
-        return {"items": items, "total": total, "page": page, "page_size": page_size}
+        return self.store.record_page(" AND ".join(clauses), values, "created DESC,rowid DESC", page, page_size,
+                                      all_rows=all_rows, fields=_ITEM_LIST_FIELDS if compact else (), conn=conn)
 
-    def query_rules(self, filters=None):
+    def rule_summaries(self):
+        return self.store.record_page("kind='knowledge_rule'", [], "created DESC,rowid DESC", 1, 50,
+                                      all_rows=True, fields=_RULE_LIST_FIELDS)["items"]
+
+    def query_rules(self, filters=None, conn=None):
         filters = filters or {}
         needle = str(filters.get("q") or "").casefold()
         pair = str(filters.get("pair") or "").casefold()
         status = str(filters.get("status") or "")
         code = str(filters.get("taxonomy_code") or "")
         output = []
-        for rule in self.store.all("knowledge_rule"):
+        for rule in self.store.all("knowledge_rule", conn):
             if status and rule.get("status") != status:
                 continue
             if pair and str(rule.get("scope", {}).get("pair") or "").casefold() != pair:
@@ -299,7 +321,7 @@ class Knowledge:
                 continue
             if needle:
                 haystack = (
-                    rule.get("label"), rule.get("check"), rule.get("limitations"),
+                    rule.get("label"), rule.get("check"), rule.get("limitations"), rule.get("prompt_guidance"),
                     rule.get("taxonomy_code"), rule.get("scope", {}).get("pair"),
                     rule.get("scope", {}).get("domain"),
                 )
@@ -371,22 +393,22 @@ class Knowledge:
                 item["prevention"] = prevention
             if kind == "knowledge_rule" and status == "active":
                 # Recheck live support inside the transaction, not cached counts.
-                supporters = [self.store.get("knowledge_item", i, conn) for i in item.get("support_ids", [])]
-                if not any(s["status"] == "reviewed" for s in supporters):
+                reviewed = conn.execute("""SELECT 1 FROM records WHERE kind='knowledge_item'
+                    AND id IN (SELECT value FROM json_each(?)) AND json_extract(body,'$.status')='reviewed' LIMIT 1""",
+                    [encode(item.get("support_ids", []))]).fetchone()
+                if not reviewed:
                     raise ValueError("启用规则前，至少复核一条依据；规则仍是人工核查清单，不自动判错。")
                 if item.get("stale"):
                     raise ValueError("规则依据已变化，请先重新整理并复核当前草案。")
             reviews = item.setdefault("reviews", [])
             reviews.append({"time": now(), "reviewer": reviewer, "note": review_note, "requested_status": status, "version": version})
             if kind == "knowledge_item" and status == "reviewed" and item.get("require_second_review"):
-                reset = max((index + 1 for index, r in enumerate(reviews) if r["requested_status"] in ("pending", "deprecated")), default=0)
-                approved = {r["reviewer"].casefold() for r in reviews[reset:] if r["requested_status"] == "reviewed"}
-                if len(approved) < 2:
+                if len(_reviewers_this_round(reviews)) < 2:
                     status = "pending"
             item.update(status=status, reviewer=reviewer, review_note=review_note, version=version + 1)
-            saved = self.store._put(conn, kind, item)
-        self.organize()
-        return saved
+            self.store._put(conn, kind, item)
+            self._organize(conn)
+            return self.store.get(kind, identifier, conn)
 
     def update_rule_spec(self, identifier, version, reviewer, review_note, mitigation_layers=None, prompt_guidance="", detector=None):
         """Author or update engineering mitigation specs on a rule; active rules return to draft."""
@@ -401,6 +423,10 @@ class Knowledge:
             rule = self.store.get("knowledge_rule", identifier, conn)
             if rule["version"] != version:
                 raise Conflict("规则已更新，请重新打开后再保存工程规格。")
+            layers = layers or recommended_layers(rule.get("taxonomy_code", ""))
+            if (layers == (rule.get("mitigation_layers") or recommended_layers(rule.get("taxonomy_code", "")))
+                    and guidance == (rule.get("prompt_guidance") or "") and clean_detector == rule.get("detector")):
+                return rule
             new_status = "draft" if rule.get("status") == "active" else rule.get("status", "draft")
             reviews = rule.setdefault("reviews", [])
             reviews.append({
@@ -408,7 +434,7 @@ class Knowledge:
                 "requested_status": new_status, "version": version, "action": "spec_update",
             })
             rule.update(
-                mitigation_layers=layers or recommended_layers(rule.get("taxonomy_code", "")),
+                mitigation_layers=layers,
                 prompt_guidance=guidance,
                 detector=clean_detector,
                 status=new_status,
@@ -420,38 +446,82 @@ class Knowledge:
 
     def dry_run_rule(self, identifier="", detector=None, pair="", taxonomy_code="", only_reviewed=False):
         """Run an offline regression check of a deterministic detector against library items."""
-        rule = self.store.get("knowledge_rule", identifier) if identifier else None
-        eff_detector = detector if detector is not None else (rule.get("detector") if rule else None)
-        if not eff_detector:
-            raise ValueError("请先配置确定性检测器，再执行离线回测。")
-        eff_pair = str(pair or (rule.get("scope", {}).get("pair") if rule else "") or "").strip()
-        eff_code = str(taxonomy_code or (rule.get("taxonomy_code") if rule else "") or "").strip()
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            rule = self.store.get("knowledge_rule", identifier, conn) if identifier else {}
+            detector = detector if detector is not None else rule.get("detector")
+            if not detector:
+                raise ValueError("请先配置确定性检测器，再执行离线回测。")
+            scope = rule.get("scope") or {}
+            pair = str(pair or scope.get("pair") or "").strip()
+            code = str(taxonomy_code or rule.get("taxonomy_code") or "").strip()
+            domain = scope.get("domain")
+            items = self._evaluation_items(conn, pair, domain, code, only_reviewed, ordered=True)
+            report = dry_run_detector(detector, items)
+        report_scope = {"pair": pair, "taxonomy_code": code, "only_reviewed": bool(only_reviewed)}
+        if domain is not None:
+            report_scope["domain"] = domain
+        return {**report, "rule_id": identifier or "", "scope": report_scope}
+
+    @staticmethod
+    def _evaluation_items(conn, pair="", domain=None, code="", only_reviewed=False, *, ordered=False):
+        fields = ("id", "pair", "domain", "taxonomy_code", "status", "model_reported",
+                  "source_text", "translated_text", "corrected_text")
         clauses = [
             "kind='knowledge_item'",
             "IFNULL(json_extract(body,'$.status'),'') != 'deprecated'",
             "IFNULL(json_extract(body,'$.entry_type'),'') NOT IN ('source_note','statistical')",
+            "IFNULL(json_extract(body,'$.instance_kind'),'') != 'production'",
         ]
         values = []
         if only_reviewed:
             clauses.append("json_extract(body,'$.status')='reviewed'")
-        if eff_pair:
+        if pair:
             clauses.append("lower(IFNULL(json_extract(body,'$.pair'),''))=lower(?)")
-            values.append(eff_pair)
-        if eff_code:
+            values.append(pair)
+        if domain is not None:
+            # The organizer creates separate groups for exact domain labels, including "".
+            clauses.append("IFNULL(json_extract(body,'$.domain'),'')=?")
+            values.append(domain)
+        if code:
             clauses.append("json_extract(body,'$.taxonomy_code')=?")
-            values.append(eff_code)
-        with self.store.connect() as conn:
-            rows = conn.execute(
-                "SELECT body FROM records WHERE " + " AND ".join(clauses) + " ORDER BY created DESC, rowid DESC",
-                values,
-            ).fetchall()
-        items = [json.loads(row[0]) for row in rows]
-        report = dry_run_detector(eff_detector, items)
-        return {
-            **report,
-            "rule_id": identifier or "",
-            "scope": {"pair": eff_pair, "taxonomy_code": eff_code, "only_reviewed": bool(only_reviewed)},
-        }
+            values.append(code)
+        projection = ",".join("'$." + field + "'" for field in fields)
+        order = " ORDER BY created DESC,rowid DESC" if ordered else ""
+        for row in conn.execute(f"SELECT json_extract(body,{projection}) FROM records WHERE " + " AND ".join(clauses) + order, values):
+            yield dict(zip(fields, json.loads(row[0])))
+
+    def rule_dry_run_summaries(self, rules, conn=None):
+        if conn is None:
+            with self.store.connect() as connection:
+                return self.rule_dry_run_summaries(rules, connection)
+        evaluations = {}
+        by_scope = defaultdict(list)
+        for rule in rules:
+            if not rule.get("detector"):
+                continue
+            try:
+                evaluation = DetectorEvaluation(rule["detector"], max_samples=0)
+            except ValueError:
+                continue  # Invalid saved detectors retain a null export summary.
+            evaluations[rule["id"]] = evaluation
+            scope = rule.get("scope") or {}
+            pair = (scope.get("pair") or "").strip().translate(_SQLITE_LOWER) or None
+            code = (rule.get("taxonomy_code") or "").strip() or None
+            by_scope[(pair, scope.get("domain"), code)].append(evaluation)
+        if not by_scope:
+            return {}
+        # Filter shared dimensions in SQL. Old rules with a missing dimension
+        # use a wildcard; even those groups share the same pass through the corpus.
+        filters = [values[0] if len(set(values)) == 1 else None for values in zip(*by_scope)]
+        masks = {tuple(value is not None for value in scope) for scope in by_scope}
+        for item in self._evaluation_items(conn, *filters):
+            scope = ((item["pair"] or "").translate(_SQLITE_LOWER), item["domain"] or "", item["taxonomy_code"] or "")
+            for mask in masks:
+                key = tuple(value if use else None for value, use in zip(scope, mask))
+                for evaluation in by_scope.get(key, ()):
+                    evaluation.add(item)
+        return {identifier: evaluation.summary() for identifier, evaluation in evaluations.items()}
 
     def _records_by_ids(self, conn, kind, identifiers):
         found = {}
@@ -581,30 +651,30 @@ class Knowledge:
             if not config["enabled"] or not config.get("next_run") or config["next_run"] > now():
                 return None
         with self.store.connect(True) as conn:
+            return self._organize(conn, automatic)
+
+    def _organize(self, conn, automatic=False):
+        if automatic:
             config = self.settings(conn)
-            if automatic and (not config["enabled"] or not config.get("next_run") or config["next_run"] > now()):
+            if not config["enabled"] or not config.get("next_run") or config["next_run"] > now():
                 return None
-            if automatic:
-                # Only a scheduled cycle advances the timer; manual calls after a
-                # collection or review must not push the next scheduled run back.
-                config["next_run"] = (datetime.now(timezone.utc) + timedelta(minutes=config["interval_minutes"])).isoformat(timespec="seconds") if config["enabled"] else None
-                self._settings(conn, config)
-            # One fingerprint map replaces a query per case and per article.
-            prior = {row[0]: json.loads(row[1]) for row in conn.execute(
-                "SELECT fingerprint, body FROM records WHERE kind='knowledge_item' AND fingerprint IS NOT NULL")}
-            self._sync_cases(conn, prior)
-            self._sync_leads(conn, prior)
-            items = self._ordered_knowledge_items(conn, prior)
-            self._refresh_classifications(conn, items)
-            signature = digest([[i["id"], i["version"], i["status"], i.get("taxonomy_code")] for i in sorted(items, key=lambda i: i["id"])])
-            signature = digest([signature, TAXONOMY])
-            previous = conn.execute("SELECT body FROM records WHERE kind='knowledge_cycle' ORDER BY created DESC,rowid DESC LIMIT 1").fetchone()
-            previous = json.loads(previous[0]) if previous else {}
-            if previous.get("signature") == signature:
-                return {**previous, "unchanged": True}
-            summary = self._build_rules(conn, items)
-            return self.store._put(conn, "knowledge_cycle", {"signature": signature, "automatic": automatic, "total": len(items), **summary,
-                "unmapped": sum(i.get("unmapped", False) for i in items), "status": "completed", "llm_calls": 0})
+            config["next_run"] = (datetime.now(timezone.utc) + timedelta(minutes=config["interval_minutes"])).isoformat(timespec="seconds")
+            self._settings(conn, config)
+        prior = {row[0]: json.loads(row[1]) for row in conn.execute(
+            "SELECT fingerprint, body FROM records WHERE kind='knowledge_item' AND fingerprint IS NOT NULL")}
+        self._sync_cases(conn, prior)
+        self._sync_leads(conn, prior)
+        items = self._ordered_knowledge_items(conn, prior)
+        self._refresh_classifications(conn, items)
+        signature = digest([[i["id"], i["version"], i["status"], i.get("taxonomy_code")] for i in sorted(items, key=lambda i: i["id"])])
+        signature = digest([signature, TAXONOMY])
+        previous = conn.execute("SELECT body FROM records WHERE kind='knowledge_cycle' ORDER BY created DESC,rowid DESC LIMIT 1").fetchone()
+        previous = json.loads(previous[0]) if previous else {}
+        if previous.get("signature") == signature:
+            return {**previous, "unchanged": True}
+        summary = self._build_rules(conn, items)
+        return self.store._put(conn, "knowledge_cycle", {"signature": signature, "automatic": automatic, "total": len(items), **summary,
+            "unmapped": sum(i.get("unmapped", False) for i in items), "status": "completed", "llm_calls": 0})
 
     def _build_rules(self, conn, items):
         """Regenerate draft QA checklists for each (pair, domain, taxonomy) group; mark vanished groups stale."""
@@ -671,49 +741,47 @@ class Knowledge:
         self.store._put(conn, "knowledge_rule", rule, group_key)
         return draft_count + (status == "draft"), changed + changed_support
 
-    def dashboard(self):
+    def dashboard(self, compact=False):
         with self.store.connect() as conn:
             conn.execute("BEGIN")
-            # Only the summary fields are needed from potentially large source
-            # bodies. A multi-path JSON array preserves JSON booleans and nulls;
-            # json_type distinguishes an absent optional field from explicit null.
+            # Accumulate the counts and distinct families without retaining every row.
             fields = ("status", "entry_type", "pair", "taxonomy_code", "source_text", "unmapped")
             projection = ",".join("'$." + field + "'" for field in fields)
             rows = conn.execute("SELECT json_extract(body," + projection + "),"
-                "json_type(body,'$.source_text'),json_type(body,'$.unmapped') "
+                "json_type(body,'$.source_text') "
                 "FROM records WHERE kind='knowledge_item' ORDER BY created DESC,rowid DESC")
-            items = []
-            for row in rows:
-                item = dict(zip(fields, json.loads(row[0])))
-                if row[1] is None:
-                    item["source_text"] = ""
-                if row[2] is None:
-                    item["unmapped"] = False
-                items.append(item)
+            statuses, entry_types, totals, reviewed = Counter(), Counter(), Counter(), Counter()
+            families = defaultdict(set)
+            unmapped = 0
+            for data, source_type in rows:
+                status, entry_type, pair, code, source, needs_mapping = json.loads(data)
+                statuses[status] += 1
+                entry_types[entry_type] += 1
+                unmapped += bool(needs_mapping)
+                if status != "deprecated" and entry_type != "source_note":
+                    totals[pair] += 1
+                    reviewed[pair] += status == "reviewed"
+                    families[pair].add((code, family(source if source_type is not None else "")))
             rule_counts = conn.execute("SELECT count(*),"
                 "COALESCE(sum(json_extract(body,'$.status')='active'),0) "
                 "FROM records WHERE kind='knowledge_rule'").fetchone()
-            rules = [json.loads(row[0]) for row in conn.execute(
+            rules = [] if compact else [json.loads(row[0]) for row in conn.execute(
                 "SELECT body FROM records WHERE kind='knowledge_rule' "
                 "ORDER BY json_extract(body,'$.support_total') DESC,json_extract(body,'$.label'),"
                 "created DESC,rowid DESC LIMIT 50")]
             config = self.settings(conn)
             cycles = [json.loads(r[0]) for r in conn.execute("SELECT body FROM records WHERE kind='knowledge_cycle' ORDER BY created DESC,rowid DESC LIMIT 10")]
-            imports = [json.loads(r[0]) for r in conn.execute("SELECT body FROM records WHERE kind='knowledge_import' ORDER BY created DESC,rowid DESC LIMIT 10")]
+            imports = [] if compact else [json.loads(r[0]) for r in conn.execute("SELECT body FROM records WHERE kind='knowledge_import' ORDER BY created DESC,rowid DESC LIMIT 10")]
             health = [json.loads(row[0]) for row in conn.execute(
                 "SELECT body FROM records WHERE kind='knowledge_source_health' ORDER BY created DESC,rowid DESC LIMIT 50")]
-        statuses = Counter(i["status"] for i in items)
-        pairs = defaultdict(list)
-        for item in items:
-            if item["status"] != "deprecated" and item["entry_type"] != "source_note":
-                pairs[item["pair"]].append(item)
-        coverage = [{"pair": pair, "total": len(values), "reviewed": sum(i["status"] == "reviewed" for i in values), "target": config["pair_target"],
-                     "deficit": max(0, config["pair_target"] - sum(i["status"] == "reviewed" for i in values)),
-                     "pattern_families": len({(i.get("taxonomy_code"), family(i.get("source_text", ""))) for i in values})} for pair, values in sorted(pairs.items())]
-        return {"counts": {"total": len(items), **{key: statuses[key] for key in KNOWLEDGE_STATUSES}, "rules": rule_counts[0], "active_rules": rule_counts[1]},
-                "entry_types": dict(Counter(i["entry_type"] for i in items)), "coverage": coverage, "settings": config, "taxonomy": TAXONOMY,
+        target = config["pair_target"]
+        coverage = [{"pair": pair, "total": totals[pair], "reviewed": reviewed[pair], "target": target,
+                     "deficit": max(0, target - reviewed[pair]), "pattern_families": len(families[pair])}
+                    for pair in sorted(totals)]
+        return {"counts": {"total": statuses.total(), **{key: statuses[key] for key in KNOWLEDGE_STATUSES}, "rules": rule_counts[0], "active_rules": rule_counts[1]},
+                "entry_types": dict(entry_types), "coverage": coverage, "settings": config, "taxonomy": TAXONOMY,
                 "rules": rules, "cycles": cycles, "last_cycle": cycles[0] if cycles else None,
-                "imports": imports, "unmapped": sum(i.get("unmapped", False) for i in items), "source_health": health,
+                "imports": imports, "unmapped": unmapped, "source_health": health,
                 "entry_type_labels": ENTRY_TYPES, "status_labels": KNOWLEDGE_STATUSES, "rule_status_labels": RULE_STATUSES}
 
     def coverage_plan(self, pair, use_llm=False):

@@ -2,12 +2,13 @@
 import csv
 import hashlib
 import io
+import json
 import unittest
 import zipfile
 from unittest.mock import patch
 from xml.sax.saxutils import escape
 
-from collector.knowledge_import import DETAIL_HEADERS, LIVE_HEADERS, parse_csv, parse_workbook
+from collector.knowledge_import import DETAIL_HEADERS, LIVE_HEADERS, parse_csv, parse_jsonl, parse_workbook
 
 
 LIVE_ROW = [
@@ -68,6 +69,18 @@ def xlsx_bytes(sheets, formula=None):
 
 
 class KnowledgeImportTests(unittest.TestCase):
+    def test_jsonl_keeps_physical_rows_and_does_not_promote_non_observations(self):
+        common = {"source": "two\u2028lines", "hypothesis": "output"}
+        rows = [{**common, "entry_type": kind} for kind in ("statistical", "source_note", "unrecognized")]
+        rows.extend([{**common, "instance_kind": "production"}, {**common, "hypothesis": {"text": "wrong shape"}}, common])
+        content = "\r\n".join(json.dumps(row, ensure_ascii=False) for row in rows).encode("utf-8-sig")
+        result = parse_jsonl(content, "eval.jsonl")
+        self.assertEqual(result["summary"]["rows"], 6)
+        self.assertEqual([row["row"] for row in result["errors"]], [3, 4, 5])
+        self.assertEqual(result["summary"]["entry_types"], {"statistical": 1, "source_note": 1, "observed": 1})
+        self.assertEqual(result["items"][-1]["source_text"], common["source"])
+        self.assertEqual(result["items"][-1]["provenance"]["row"], 6)
+
     def test_live_header_at_row_one_keeps_provenance_and_pending(self):
         content = xlsx_bytes([("案例库", [list(LIVE_HEADERS) + ["入库版本", "状态"], LIVE_ROW])])
         result = parse_workbook(content, "C:\\private\\research.xlsx")

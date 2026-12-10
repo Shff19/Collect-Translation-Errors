@@ -165,6 +165,19 @@ class CaseScopeTests(unittest.TestCase):
 
 
 class LogBatchTests(unittest.TestCase):
+    def test_full_event_window_still_batches_routine_logs_and_flushes_errors(self):
+        store = Mock()
+        run = {"id": "r", "plan_id": "p", "plan_snapshot": {"revisit": True}, "counts": {"errors": 0}, "events": []}
+        ctx = RunContext(store, run, None, lambda: False)
+        with patch("collector.jobs.EVENT_LIMIT", 4), patch("collector.jobs.time.monotonic", return_value=1):
+            for i in range(10):
+                ctx.log(str(i))
+            self.assertEqual(store.update_run.call_count, 3)
+            ctx.fail("source unavailable")
+        last = store.update_run.call_args.kwargs
+        self.assertEqual([e["message"] for e in last["events"]], ["7", "8", "9", "source unavailable"])
+        self.assertEqual(last["counts"]["errors"], 1)
+
     def test_routine_logs_flush_in_batches_and_failures_stay_visible(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

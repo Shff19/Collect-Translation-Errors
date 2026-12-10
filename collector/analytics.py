@@ -12,89 +12,69 @@ from .schema import ORIGINS, normalized
 from .taxonomy import MITIGATION_LAYERS, TAXONOMY, recommended_layers
 
 _TAXONOMY_BY_CODE = {item["code"]: item for item in TAXONOMY}
+_UNDECLARED_MODELS = {"", "未知", "未披露", "来源未披露", "未实测", "未提供", "通用示例", "多模型对比",
+                      "unknown", "n/a", "not disclosed"}
+
+
+def _project(conn, kind, fields):
+    paths = ",".join("'$." + field + "'" for field in fields)
+    for row in conn.execute(f"SELECT json_extract(body,{paths}) FROM records WHERE kind=?", [kind]):
+        yield json.loads(row[0])
 
 
 def build_analytics_matrix(store, filters: dict | None = None) -> dict:
     """Compute Model x Dimension matrix, hotspots, rule engineering gaps, and layer coverage."""
-    filters = filters or {}
+    with store.connect() as conn:
+        conn.execute("BEGIN")
+        return _matrix(conn, filters or {})
+
+
+def _matrix(conn, filters):
     only_reviewed = str(filters.get("scope") or "").strip().lower() == "reviewed"
     pair_filter = str(filters.get("pair") or "").strip().lower()
     domain_filter = str(filters.get("domain") or "").strip().lower()
     origin_filter = str(filters.get("origin") or "").strip().lower()
 
-    with store.connect() as conn:
-        conn.execute("BEGIN")
-        # 1. Case origin breakdown (grounded web/manual cases, excluding production).
-        case_rows = conn.execute(
-            "SELECT json_extract(body,'$.translation_origin','$.status','$.source_lang','$.target_lang','$.content_type','$.instance_kind') "
-            "FROM records WHERE kind='case'"
-        ).fetchall()
-
-        # 2. Knowledge items (compact projection).
-        item_fields = ("status", "entry_type", "pair", "domain", "taxonomy_code", "dimension", "label", "model_reported", "source_case_id")
-        proj = ",".join("'$." + f + "'" for f in item_fields)
-        item_rows = conn.execute(
-            "SELECT json_extract(body," + proj + ") FROM records WHERE kind='knowledge_item'"
-        ).fetchall()
-
-        # 3. Knowledge rules (compact projection).
-        rule_rows = conn.execute(
-            "SELECT json_extract(body,'$.id','$.status','$.scope.pair','$.scope.domain','$.taxonomy_code',"
-            "'$.prompt_guidance','$.detector','$.mitigation_layers','$.stale') "
-            "FROM records WHERE kind='knowledge_rule'"
-        ).fetchall()
-
-    # Map case_id -> origin so origin filter can also scope case-synced knowledge items if requested.
     case_origins: dict[str, str] = {}
+    production_ids = set()
     origin_counts = {k: {"origin": k, "label": v, "total": 0, "verified": 0} for k, v in ORIGINS.items()}
-    for row in case_rows:
-        origin, status, src_lang, tgt_lang, ctype, ikind = json.loads(row[0])
+    case_fields = ("id", "translation_origin", "status", "source_lang", "target_lang", "content_type", "instance_kind")
+    for cid, origin, status, src_lang, tgt_lang, ctype, ikind in _project(conn, "case", case_fields):
         if ikind == "production":
+            production_ids.add(cid)
+            continue
+        key = origin if origin in origin_counts else "unknown"
+        if origin_filter:
+            case_origins[cid] = key
+            if key != origin_filter:
+                continue
+        if only_reviewed and status != "verified":
             continue
         pair = f"{str(src_lang or 'unknown').lower()}>{str(tgt_lang or 'unknown').lower()}"
         if pair_filter and pair != pair_filter:
             continue
         if domain_filter and domain_filter not in str(ctype or "").lower():
             continue
-        key = origin if origin in origin_counts else "unknown"
         origin_counts[key]["total"] += 1
         if status == "verified":
             origin_counts[key]["verified"] += 1
 
-    if origin_filter:
-        with store.connect() as conn:
-            for cid, orig in conn.execute(
-                "SELECT id, json_extract(body,'$.translation_origin') FROM records WHERE kind='case'"
-            ):
-                case_origins[cid] = str(orig or "unknown").lower()
-
-    # Index rules by (pair.lower(), domain.lower(), taxonomy_code)
+    # Use the organizer's exact group labels; similarly spelled domains may have different rules.
     rule_index: dict[tuple[str, str, str], dict] = {}
-    rules_total = rules_active = rules_with_prompt = rules_with_detector = rules_engineered = 0
-    for row in rule_rows:
-        rid, rstatus, rpair, rdomain, rcode, pguid, det, mlayers, stale = json.loads(row[0])
+    rule_fields = ("id", "status", "scope.pair", "scope.domain", "taxonomy_code", "prompt_guidance",
+                   "detector", "mitigation_layers", "stale")
+    for rid, rstatus, rpair, rdomain, rcode, pguid, det, mlayers, stale in _project(conn, "knowledge_rule", rule_fields):
         if stale or rstatus == "retired":
             continue
         if pair_filter and str(rpair or "").lower() != pair_filter:
             continue
         if domain_filter and domain_filter not in str(rdomain or "").lower():
             continue
-        rules_total += 1
-        if rstatus == "active":
-            rules_active += 1
-        has_prompt = bool(str(pguid or "").strip())
-        has_det = bool(det)
-        if has_prompt:
-            rules_with_prompt += 1
-        if has_det:
-            rules_with_detector += 1
-        if has_prompt or has_det:
-            rules_engineered += 1
-        rule_index[(str(rpair or "").lower(), str(rdomain or "").lower(), str(rcode or ""))] = {
+        rule_index[(rpair or "", rdomain or "", rcode or "")] = {
             "id": rid,
             "status": rstatus,
-            "has_prompt_guidance": has_prompt,
-            "has_detector": has_det,
+            "has_prompt_guidance": bool(str(pguid or "").strip()),
+            "has_detector": bool(det),
             "mitigation_layers": mlayers if isinstance(mlayers, list) and mlayers else recommended_layers(rcode),
         }
 
@@ -109,9 +89,9 @@ def build_analytics_matrix(store, filters: dict | None = None) -> dict:
     hotspot_groups: dict[tuple[str, str, str], dict] = {}
     layer_counts: Counter = Counter()
 
-    for row in item_rows:
-        status, etype, pair, domain, code, dim, label, model_rep, src_case_id = json.loads(row[0])
-        if status == "deprecated" or etype in ("source_note", "statistical"):
+    item_fields = ("status", "entry_type", "pair", "domain", "taxonomy_code", "dimension", "label", "model_reported", "source_case_id", "instance_kind")
+    for status, etype, pair, domain, code, dim, label, model_rep, src_case_id, ikind in _project(conn, "knowledge_item", item_fields):
+        if status == "deprecated" or etype in ("source_note", "statistical") or ikind == "production" or src_case_id in production_ids:
             continue
         if only_reviewed and status != "reviewed":
             continue
@@ -122,14 +102,9 @@ def build_analytics_matrix(store, filters: dict | None = None) -> dict:
         if domain_filter and domain_filter not in domain_s.lower():
             continue
         if origin_filter:
-            if src_case_id:
-                if case_origins.get(src_case_id, "unknown") != origin_filter:
-                    continue
-            elif origin_filter == "ai":
-                # Keep observed/reported items with a declared model when filtering for AI
-                if etype != "observed" and not normalized(model_rep or ""):
-                    continue
-            else:
+            # A model mentioned in research is not an attribution of the translation.
+            origin = case_origins.get(src_case_id, "unknown") if src_case_id else ("ai" if etype == "observed" else "unknown")
+            if origin != origin_filter:
                 continue
 
         items_total += 1
@@ -145,7 +120,7 @@ def build_analytics_matrix(store, filters: dict | None = None) -> dict:
             dim_reviewed[dim_s] += 1
 
         model_s = normalized(model_rep or "")
-        if model_s:
+        if etype in ("observed", "reported") and model_s.casefold() not in _UNDECLARED_MODELS:
             model_total[model_s] += 1
             if is_rev:
                 model_reviewed[model_s] += 1
@@ -153,7 +128,7 @@ def build_analytics_matrix(store, filters: dict | None = None) -> dict:
             if code_s:
                 model_subtypes[model_s][code_s] += 1
 
-        rinfo = rule_index.get((pair_s.lower(), domain_s.lower(), code_s))
+        rinfo = rule_index.get((pair_s, domain_s, code_s))
         layers = rinfo["mitigation_layers"] if rinfo else recommended_layers(code_s)
         for layer in layers:
             if layer in MITIGATION_LAYERS:
@@ -206,9 +181,10 @@ def build_analytics_matrix(store, filters: dict | None = None) -> dict:
     ]
     hotspots = sorted(
         hotspot_groups.values(),
-        key=lambda row: (-row["total"], -row["reviewed"], row["pair"], row["taxonomy_code"]),
-    )[:25]
+        key=lambda row: (-row["total"], -row["reviewed"], row["pair"], row["taxonomy_code"], row["domain"]),
+    )
     gap_hotspots = [row for row in hotspots if row["rule_status"] != "active" or (not row["has_prompt_guidance"] and not row["has_detector"])]
+    scoped_rules = [rule for key, rule in rule_index.items() if not (only_reviewed or origin_filter) or key in hotspot_groups]
 
     layer_distribution = [
         {"layer": key, "label": label, "count": layer_counts[key]}
@@ -220,17 +196,17 @@ def build_analytics_matrix(store, filters: dict | None = None) -> dict:
         "summary": {
             "items_total": items_total,
             "items_reviewed": items_reviewed,
-            "rules_total": rules_total,
-            "rules_active": rules_active,
-            "rules_with_prompt": rules_with_prompt,
-            "rules_with_detector": rules_with_detector,
-            "rules_engineered": rules_engineered,
+            "rules_total": len(scoped_rules),
+            "rules_active": sum(r["status"] == "active" for r in scoped_rules),
+            "rules_with_prompt": sum(r["has_prompt_guidance"] for r in scoped_rules),
+            "rules_with_detector": sum(r["has_detector"] for r in scoped_rules),
+            "rules_engineered": sum(r["has_prompt_guidance"] or r["has_detector"] for r in scoped_rules),
             "distinct_models": len(model_total),
         },
         "origin_breakdown": list(origin_counts.values()),
         "dimension_breakdown": dimension_breakdown,
         "model_matrix": model_matrix,
-        "hotspots": hotspots,
+        "hotspots": hotspots[:25],
         "rule_gaps": gap_hotspots[:15],
         "layer_distribution": layer_distribution,
         "mitigation_layers": MITIGATION_LAYERS,

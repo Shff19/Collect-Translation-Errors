@@ -10,6 +10,8 @@ const commonSource = fs.readFileSync(path.join(__dirname, "../web/common.js"), "
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const response = data => ({ok:true, json:async () => data});
 const dashboard = {stats:{cases:0, articles:0, statuses:{}, categories:{}}, plans:[], runs:[]};
+const knowledgeDashboard = "/api/knowledge/dashboard?compact=true";
+const knowledgeRules = "/api/knowledge/rules?compact=true";
 const boot = {version:"test", token:"session", default_plan:{search:"google_news_rss", keywords:[], language_pairs:[], regions:[], feed_urls:[], page_urls:[], include_domains:[], exclude_domains:[], exclude_keywords:[], content_types:[], origins:[]}, content_types:{}, origins:{}, settings:{}, error_types:{}, statuses:{}};
 
 // Run the actual browser entrypoint with a minimal DOM, retaining async handlers.
@@ -584,8 +586,8 @@ test("an already saved verified case is ready without requesting another review"
 });
 
 function knowledgeResponse(url) {
-  if (url === "/api/knowledge/dashboard") return response({counts:{total:8287,rules:2273},taxonomy:[],coverage:[],settings:{}});
-  if (url === "/api/knowledge/rules") return response({items:Array.from({length:60},(_,i) => ({id:`r${i}`,status:"draft",label:"误译",scope:{pair:"en>zh",domain:"通用"}}))});
+  if (url === knowledgeDashboard) return response({counts:{total:8287,rules:2273},taxonomy:[],coverage:[],settings:{}});
+  if (url === knowledgeRules) return response({items:Array.from({length:60},(_,i) => ({id:`r${i}`,status:"draft",label:"误译",scope:{pair:"en>zh",domain:"通用"}}))});
   if (url.startsWith("/api/knowledge/items?")) return response({items:[],total:0,page_size:30});
 }
 
@@ -595,14 +597,14 @@ test("the integrated knowledge workbench reuses rules until explicit refresh or 
   await app.click({knowledgeTab:"rules"});
   await app.click({knowledgeRulePage:"1"});
   await app.submit(form("knowledge-rule-filters",{q:"误译"}));
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/rules").length,1);
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/dashboard").length,1);
+  assert.equal(app.requests.filter(r => r.url === knowledgeRules).length,1);
+  assert.equal(app.requests.filter(r => r.url === knowledgeDashboard).length,1);
   await app.click({},"refresh");
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/rules").length,2);
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/dashboard").length,2);
+  assert.equal(app.requests.filter(r => r.url === knowledgeRules).length,2);
+  assert.equal(app.requests.filter(r => r.url === knowledgeDashboard).length,2);
   await app.click({view:"plans"}); await app.click({view:"knowledge"});
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/rules").length,3);
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/dashboard").length,3);
+  assert.equal(app.requests.filter(r => r.url === knowledgeRules).length,3);
+  assert.equal(app.requests.filter(r => r.url === knowledgeDashboard).length,3);
 });
 
 test("closing or navigating away cancels knowledge details before they can open",async () => {
@@ -638,8 +640,8 @@ test("reviewing a projected original case refreshes knowledge statistics and rul
   const c = candidate("original");
   let updated = false;
   const app = start((url,options) => {
-    if (url === "/api/knowledge/dashboard") return response({counts:{total:8287,reviewed:updated ? 1 : 0,rules:1},taxonomy:[],coverage:[],settings:{}});
-    if (url === "/api/knowledge/rules") return response({items:[{id:"rule",status:"draft",label:updated ? "AFTER_CASE_REVIEW" : "BEFORE_CASE_REVIEW",scope:{pair:"en>zh"}}]});
+    if (url === knowledgeDashboard) return response({counts:{total:8287,reviewed:updated ? 1 : 0,rules:1},taxonomy:[],coverage:[],settings:{}});
+    if (url === knowledgeRules) return response({items:[{id:"rule",status:"draft",label:updated ? "AFTER_CASE_REVIEW" : "BEFORE_CASE_REVIEW",scope:{pair:"en>zh"}}]});
     if (url === "/api/knowledge/items/projected") return response({id:"projected",version:1,status:"pending",entry_type:"reported",source_case_id:c.id});
     if (url === "/api/cases/original") {
       if (options.method === "PUT") { updated = true; return response({...c,status:"verified"}); }
@@ -650,8 +652,8 @@ test("reviewing a projected original case refreshes knowledge statistics and rul
   await tick(); await app.click({view:"knowledge"}); await app.click({knowledgeTab:"rules"});
   await app.click({knowledgeItem:"projected"}); await app.click({case:c.id});
   await app.submit(form("case-form",{...c,status:"verified"},{id:c.id,version:"1"}));
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/dashboard").length,2);
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/rules").length,2);
+  assert.equal(app.requests.filter(r => r.url === knowledgeDashboard).length,2);
+  assert.equal(app.requests.filter(r => r.url === knowledgeRules).length,2);
   assert.match(app.nodes.get("#content").innerHTML,/<span>已复核<\/span><strong>1<\/strong>/);
   assert.match(app.nodes.get("#content").innerHTML,/AFTER_CASE_REVIEW/);
 });
@@ -660,8 +662,8 @@ test("manual entry from a knowledge body note refreshes statistics and rules",as
   let inserted = false;
   const article = {id:"article",title:"Cached evidence",url:"https://example.com/source",text:"source original wrong original evidence original",status:"lead",note:"cached",collected_at:"2026-10-12T00:00:00+00:00"};
   const app = start((url,options) => {
-    if (url === "/api/knowledge/dashboard") return response({counts:{total:inserted ? 8288 : 8287,rules:1},taxonomy:[],coverage:[],settings:{}});
-    if (url === "/api/knowledge/rules") return response({items:[{id:"rule",status:"draft",label:inserted ? "AFTER_MANUAL_ENTRY" : "BEFORE_MANUAL_ENTRY",scope:{pair:"en>zh"}}]});
+    if (url === knowledgeDashboard) return response({counts:{total:inserted ? 8288 : 8287,rules:1},taxonomy:[],coverage:[],settings:{}});
+    if (url === knowledgeRules) return response({items:[{id:"rule",status:"draft",label:inserted ? "AFTER_MANUAL_ENTRY" : "BEFORE_MANUAL_ENTRY",scope:{pair:"en>zh"}}]});
     if (url === "/api/knowledge/items/note") return response({id:"note",version:1,status:"pending",entry_type:"source_note",source_article_id:article.id,source_title:article.title});
     if (url === "/api/articles/article") return response(article);
     if (url === "/api/articles/article/cases" && options.method === "POST") { inserted = true; return response({inserted:true,case:candidate("manual")}); }
@@ -670,8 +672,8 @@ test("manual entry from a knowledge body note refreshes statistics and rules",as
   await tick(); await app.click({view:"knowledge"}); await app.click({knowledgeTab:"rules"});
   await app.click({knowledgeItem:"note"}); await app.click({article:article.id});
   await app.submit(form("manual-case",candidate("manual"),{id:article.id}));
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/dashboard").length,2);
-  assert.equal(app.requests.filter(r => r.url === "/api/knowledge/rules").length,2);
+  assert.equal(app.requests.filter(r => r.url === knowledgeDashboard).length,2);
+  assert.equal(app.requests.filter(r => r.url === knowledgeRules).length,2);
   assert.match(app.nodes.get("#content").innerHTML,/<strong>8288<\/strong>/);
   assert.match(app.nodes.get("#content").innerHTML,/AFTER_MANUAL_ENTRY/);
   assert.equal(app.nodes.get("#article-dialog").open,false);
@@ -694,8 +696,8 @@ test("failed original-case reviews and manual entries retain knowledge snapshots
     assert.equal(app.nodes.get(manual ? "#article-dialog" : "#editor").open,true);
     assert.equal(app.cancel(manual ? "article-dialog" : "editor"),true);
     await app.click({knowledgeTab:"rules"});
-    assert.equal(app.requests.filter(r => r.url === "/api/knowledge/dashboard").length,1);
-    assert.equal(app.requests.filter(r => r.url === "/api/knowledge/rules").length,1);
+    assert.equal(app.requests.filter(r => r.url === knowledgeDashboard).length,1);
+    assert.equal(app.requests.filter(r => r.url === knowledgeRules).length,1);
   }
 });
 
@@ -999,9 +1001,9 @@ test("integrated knowledge export downloads CSV and checklist through knowledgeC
   const kItems = {items:[{id:"k1",entry_type:"reported",status:"pending",pair:"en>zh",source_text:"Keep dry",translated_text:"保持湿润"}],total:1,page:1,page_size:30};
   const kRules = {items:[{id:"r1",status:"draft",label:"误译",taxonomy_code:"accuracy.mistranslation",scope:{pair:"en>zh",domain:"通用"},check:"核对反义",limitations:"需语境",support_total:1,support_reviewed:0}]};
   const app = startIntegrated(url => {
-    if (url === "/api/knowledge/dashboard") return {ok:true, json:async () => kDash, blob:async () => ""};
+    if (url === knowledgeDashboard) return {ok:true, json:async () => kDash, blob:async () => ""};
     if (url.startsWith("/api/knowledge/items")) return {ok:true, json:async () => kItems, blob:async () => ""};
-    if (url === "/api/knowledge/rules") return {ok:true, json:async () => kRules, blob:async () => ""};
+    if (url === knowledgeRules) return {ok:true, json:async () => kRules, blob:async () => ""};
     if (url.startsWith("/api/knowledge/export.csv") || url.startsWith("/api/knowledge/rules/export.checklist")) {
       return {ok:true, json:async () => ({}), blob:async () => "exported-data"};
     }
@@ -1020,7 +1022,7 @@ test("integrated knowledge export downloads CSV and checklist through knowledgeC
 
   // Unapplied knowledge filter draft prompts before navigating away when confirm() is false.
   const locked = startIntegrated(url => {
-    if (url === "/api/knowledge/dashboard") return {ok:true, json:async () => kDash, blob:async () => ""};
+    if (url === knowledgeDashboard) return {ok:true, json:async () => kDash, blob:async () => ""};
     if (url.startsWith("/api/knowledge/items")) return {ok:true, json:async () => kItems, blob:async () => ""};
   }, false);
   await tick();
@@ -1106,4 +1108,82 @@ test("quick jump, plan clone, health self-check, model probe and selection fill 
   app.windowObj._selection = "Keep dry";
   await app.click({fillManual:"source_text"});
   assert.equal(srcField.value, "Keep dry");
+});
+
+test("saving engineering specs keeps a sibling review draft and advances both form versions", async () => {
+  let save;
+  const app = start((url,options) => {
+    if (url === "/api/knowledge/rules/r/spec") return new Promise(resolve => { save = resolve; });
+    if (url === "/api/knowledge/rules/r") return response({id:"r",version:options.method === "PUT" ? 3 : 1,status:"draft",support_reviewed:1});
+    return knowledgeResponse(url);
+  },false,true);
+  await tick();
+  await app.click({view:"knowledge"});
+  await app.click({knowledgeRule:"r"});
+  const spec = form("knowledge-rule-spec",{reviewer:"甲",review_note:"规格"},{id:"r",version:"1"});
+  const review = form("knowledge-rule-review",{reviewer:"乙",review_note:"核对",status:"active"},{id:"r",version:"1",reviewed:"1"});
+  for (const f of [spec,review]) {
+    f.matches = selector => selector === "#editor form[data-version]" || (selector === "#editor form[data-edit-revision]" && !!f.dataset.editRevision);
+    app.nodes.set("#" + f.id,f);
+  }
+  app.input(spec);
+  assert.equal(app.cancel("editor"),true);
+  const pending = app.submit(spec);
+  await tick();
+  app.input(review);
+  save(response({id:"r",version:2,status:"draft"}));
+  await pending;
+  assert.equal(app.nodes.get("#editor").open,true);
+  assert.equal(spec.dataset.version,"2");
+  assert.equal(review.dataset.version,"2");
+  assert.equal(app.cancel("editor"),true);
+  await app.submit(review);
+  assert.equal(JSON.parse(app.requests.find(r => r.url === "/api/knowledge/rules/r" && r.options.method === "PUT").options.body).version,2);
+  assert.equal(app.nodes.get("#editor").open,false);
+  app.input(review); // A change/blur event may arrive as the saved dialog closes.
+  await app.click({knowledgeRule:"r"});
+  assert.equal(app.nodes.get("#editor").open,true);
+});
+
+test("a delayed observation save leaves a newly opened editor intact", async () => {
+  let save;
+  const app = start(url => url === "/api/knowledge/observed" ? new Promise(resolve => { save = resolve; }) : knowledgeResponse(url),true,true);
+  await tick();
+  await app.click({view:"knowledge"});
+  await app.click({knowledgeAction:"add-observed"});
+  const observation = form("knowledge-observed",{pair:"en>zh",source_text:"abc",translated_text:"def",context:"上下文"});
+  app.input(observation);
+  const pending = app.submit(observation);
+  await tick();
+  await app.click({close:"editor"});
+  await app.click({action:"new-plan"});
+  save(response({inserted:true}));
+  await pending;
+  assert.equal(app.nodes.get("#editor").open,true);
+  assert.match(app.nodes.get("#editor-body").innerHTML,/id="plan-form"/);
+});
+
+test("a late production preview cannot overwrite a newer preview or be committed after editing", async () => {
+  let finish, n = 0;
+  const app = startIntegrated(url => {
+    if (url === "/api/production/preview") {
+      if (++n === 1) return new Promise(resolve => { finish = resolve; });
+      return response({text:"新预览",redactions:[]});
+    }
+    if (url === "/api/production/commit") return response({id:"p"});
+  });
+  await tick();
+  app.el("#production-text").value = "旧输入";
+  const old = app.click({action:"production-preview"});
+  await tick();
+  app.el("#production-text").value = "新输入";
+  app.input({id:"production-text"});
+  await app.click({action:"production-commit"});
+  assert.equal(app.requests.some(r => r.url.endsWith("/commit")),false);
+  await app.click({action:"production-preview"});
+  finish(response({text:"旧预览",redactions:[]}));
+  await old;
+  assert.match(app.el("#production-preview").textContent,/新预览/);
+  await app.click({action:"production-commit"});
+  assert.equal(JSON.parse(app.requests.find(r => r.url.endsWith("/commit")).options.body).preview.text,"新预览");
 });

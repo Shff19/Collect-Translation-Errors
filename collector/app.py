@@ -180,6 +180,7 @@ def _status_routes(app, store, token):
     @app.get("/api/dashboard")
     def dashboard(logs: bool = True):
         with store.connect() as conn:
+            conn.execute("BEGIN")
             return {"stats": store.stats(conn), "plans": store.all("plan", conn), "runs": store.recent_runs(conn, include_logs=logs)}
 
     @app.get("/api/analytics/matrix")
@@ -369,12 +370,12 @@ def _require_grounded_review(case, body, store):
 
 def _knowledge_routes(app, store, knowledge):
     @app.get("/api/knowledge/dashboard")
-    def knowledge_dashboard():
-        return knowledge.dashboard()
+    def knowledge_dashboard(compact: bool = False):
+        return knowledge.dashboard(compact=compact)
 
     @app.get("/api/knowledge/items")
-    def knowledge_items(request: Request, page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=100)):
-        return knowledge.query(query_params(request, KNOWLEDGE_FILTERS), page, page_size)
+    def knowledge_items(request: Request, page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=100), compact: bool = False):
+        return knowledge.query(query_params(request, KNOWLEDGE_FILTERS), page, page_size, compact=compact)
 
     @app.get("/api/knowledge/items/{identifier}")
     def knowledge_item(identifier: str):
@@ -389,8 +390,8 @@ def _knowledge_routes(app, store, knowledge):
         return knowledge.add_observed(body.model_dump())
 
     @app.get("/api/knowledge/rules")
-    def knowledge_rules():
-        return {"items": store.all("knowledge_rule")}
+    def knowledge_rules(compact: bool = False):
+        return {"items": knowledge.rule_summaries() if compact else store.all("knowledge_rule")}
 
     @app.post("/api/knowledge/rules/dry-run")
     def dry_run_custom_rule(body: RuleDryRunRequest):
@@ -406,8 +407,10 @@ def _knowledge_routes(app, store, knowledge):
 
     @app.get("/api/knowledge/rules/export.rule-spec")
     def knowledge_rules_spec_export(request: Request, only_active: bool = False, with_dry_run: bool = False):
-        rows = knowledge.query_rules(query_params(request, KNOWLEDGE_RULE_FILTERS))
-        payload = build_rule_spec_package(rows, knowledge=knowledge if with_dry_run else None, only_active=only_active, with_dry_run=with_dry_run)
+        with store.connect() as conn:
+            conn.execute("BEGIN")
+            rows = knowledge.query_rules(query_params(request, KNOWLEDGE_RULE_FILTERS), conn)
+            payload = build_rule_spec_package(rows, knowledge=knowledge, only_active=only_active, with_dry_run=with_dry_run, conn=conn)
         return Response(
             json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
             media_type="application/json",
@@ -517,23 +520,32 @@ def _knowledge_rules_csv(rows):
 def _export_routes(app, store, knowledge):
     @app.get("/api/export/eval-pairs")
     def export_eval_pairs(request: Request, include_knowledge: bool = False):
-        selected = store.query_cases(query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT}), all_rows=True)["items"]
-        k_items = knowledge.query({"status": "reviewed"}, all_rows=True)["items"] if include_knowledge else None
+        filters = query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT})
+        with store.connect() as conn:
+            conn.execute("BEGIN")
+            selected = []
+            if filters["status"].lower() in ("", "verified"):
+                selected = store.query_cases({**filters, "status": "verified"}, all_rows=True, conn=conn)["items"]
+            k_items = knowledge.query({"status": "reviewed"}, all_rows=True, conn=conn)["items"] if include_knowledge else None
         data = build_eval_pairs_jsonl(selected, k_items)
         return Response(data, media_type="application/x-ndjson",
                         headers={"Content-Disposition": 'attachment; filename="translation-errors-eval-pairs.jsonl"'})
 
     @app.get("/api/export/{kind}")
     def export(kind: str, request: Request):
-        selected = store.query_cases(query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT}), all_rows=True)["items"]
+        if kind not in ("jsonl", "csv", "training"):
+            raise Missing("导出类型不存在。")
+        filters = query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT})
+        with store.connect() as conn:
+            conn.execute("BEGIN")
+            selected = store.query_cases(filters, all_rows=True, conn=conn)["items"]
+            universe = store.all("case", conn) if kind == "training" and any(filters.values()) else selected
         if kind == "jsonl":
             data, name, media = research_jsonl(selected), "translation-errors.jsonl", "application/x-ndjson"
         elif kind == "csv":
             data, name, media = csv_export(selected), "translation-errors.csv", "text/csv"
-        elif kind == "training":
-            data, name, media = build_training(selected, store.all("case")), "translation-errors-training.zip", "application/zip"
         else:
-            raise Missing("导出类型不存在。")
+            data, name, media = build_training(selected, universe), "translation-errors-training.zip", "application/zip"
         return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 

@@ -73,9 +73,8 @@ class RunContext:
         self.processed_snapshots = set()
         self.discovery_succeeded = False
         self.attempted = self.accepted = 0
-        self._pending_log = False
-        self._flushed_events = 0
-        self._flushed_at = time.monotonic()
+        self._pending_events = 0
+        self._flushed_at = None
 
     def checkpoint(self):
         if self.cancelled():
@@ -83,21 +82,17 @@ class RunContext:
 
     def log(self, message, url=""):
         self.events.append({"time": now(), "message": message, "url": url})
-        self._pending_log = True
+        self._pending_events += 1
         if len(self.events) > EVENT_LIMIT:
             del self.events[:-EVENT_LIMIT]
-            self.flush_log()
-            return
-        pending = len(self.events) - self._flushed_events
-        if self._flushed_events == 0 or pending >= 4 or time.monotonic() - self._flushed_at >= 1:
+        if self._flushed_at is None or self._pending_events >= 4 or time.monotonic() - self._flushed_at >= 1:
             self.flush_log()
 
     def flush_log(self):
-        if not self._pending_log:
+        if not self._pending_events:
             return
         self.store.update_run(self.run["id"], counts=dict(self.counts), events=list(self.events), errors=list(self.errors))
-        self._pending_log = False
-        self._flushed_events = len(self.events)
+        self._pending_events = 0
         self._flushed_at = time.monotonic()
 
     def fail(self, message, url=""):

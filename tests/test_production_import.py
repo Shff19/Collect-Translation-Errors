@@ -12,6 +12,8 @@ class ProductionImportTests(unittest.TestCase):
         self.assertNotIn("a@b.co", preview["text"])
         self.assertFalse(preview["committed"])
         self.assertGreaterEqual(len(preview["redactions"]), 3)
+        self.assertEqual({r["kind"]: r["value"] for r in preview["redactions"]},
+                         {"客户名": "[客户名]", "路径": "[路径]", "邮箱": "[邮箱]"})
         with self.assertRaises(ValueError):
             production_record(preview, confirmed=False)
         saved = production_record(preview, confirmed=True)
