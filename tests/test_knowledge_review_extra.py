@@ -66,6 +66,8 @@ class KnowledgeReviewExtraTests(unittest.TestCase):
         self.assertEqual(rule["support_ids"], [])
         self.assertGreater(rule["version"], active["version"])
         self.assertEqual(rule["reviews"], active["reviews"])
+        self.assertTrue(self.knowledge.rule_summaries()[0]["stale"])
+        self.assertEqual(self.knowledge.rules_checklist_package([rule])["sets"][0]["rules"], [])
         with self.assertRaisesRegex(ValueError, "至少复核一条依据|依据已变化"):
             self.knowledge.review("knowledge_rule", rule["id"], rule["version"], "active", "审校甲", "旧依据不能继续启用")
 

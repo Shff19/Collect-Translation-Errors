@@ -115,11 +115,11 @@ if (typeof document !== "undefined") {
   const {escape: e, safeUrl, planPayload, trainingBlockers, reviewMissing, highlightText, runProgress, activeRun, redactionSummary} = TE;
   const $ = selector => document.querySelector(selector);
   const state = {view:"overview", boot:null, dashboard:null, filters:{}, casePage:1, articlePage:1, articleStatus:"", articlePlan:"", articleRun:"", serial:0,
-    filtersDirty:false, editorDirty:false, articleDirty:false, activeCase:null, activeArticle:null, queue:null,
+    filtersDirty:false, settingsDirty:false, editorDirty:false, articleDirty:false, activeCase:null, activeArticle:null, queue:null,
     selected:new Set(), pageIds:[], caseTotal:0, exporting:false, activeRuns:new Set(), doneNotified:new Set(),
     productionPreview:null, productionNames:[], productionItems:null};
   let refreshController = null;
-  let editorEditRevision = 0, productionRevision = 0;
+  let editorEditRevision = 0, productionRevision = 0, productionListSerial = 0, settingsRevision = 0;
   // Last markup written to #content; lets the periodic poll skip identical re-renders.
   let renderedView = "", renderedHtml = null;
   const viewNames = {overview:"概览", cases:"案例库", articles:"来源与线索", plans:"采集计划", runs:"运行记录", settings:"提取模型", knowledge:"知识整理"};
@@ -179,6 +179,32 @@ if (typeof document !== "undefined") {
   function notice(message, error=false) {
     const box = $("#notice"); box.textContent = message; box.hidden = !message; box.classList.toggle("error", error);
   }
+  function retainedDraft(form, message, detail="保存期间的新修改已保留，尚未保存；请核对后再次保存。") {
+    const text = message + detail;
+    notice(text);
+    // The page-level notice is behind the modal while edits are retained.
+    const footer = form?.querySelector(".form-footer");
+    if (!footer) return;
+    form.querySelector(".draft-saved")?.remove();
+    const note = document.createElement("div");
+    note.className = "help-box draft-saved";
+    note.setAttribute("role","status");
+    note.textContent = text;
+    footer.before(note);
+  }
+  function finishEditorSave(form, tracked, saved, message) {
+    const result = tracked(saved);
+    if (result === "replaced") return false;
+    if (result === "edited") {
+      if (form.id === "production-review-form") $("#production-review-summary").innerHTML = productionReviewSummary(saved);
+      retainedDraft(form,message);
+      return false;
+    }
+    state.editorDirty = false;
+    $("#editor").close();
+    notice(message);
+    return true;
+  }
   const knowledgeContext = {
     api,
     refresh,
@@ -187,6 +213,11 @@ if (typeof document !== "undefined") {
     discardFilters: discardFilterDraft,
     defaultReviewer,
     rememberReviewer,
+    retainKnowledgeDraft(message, summary) {
+      if (summary) $("#knowledge-review-summary").innerHTML = summary;
+      const draft = document.querySelectorAll("#editor form[data-edit-revision]")[0];
+      retainedDraft(draft,message,"其他修改已保留，尚未保存。");
+    },
     isKnowledgeView: () => state.view === "knowledge",
     trackEditor(element) {
       const owner = detailSerial, revision = editorEditRevision, submitted = element.dataset.editRevision;
@@ -200,7 +231,13 @@ if (typeof document !== "undefined") {
           for (const sibling of document.querySelectorAll("#editor form[data-version]")) {
             if (sibling.dataset.id !== saved.id) continue;
             sibling.dataset.version = String(saved.version);
-            if (sibling.id === "knowledge-rule-review" && !sibling.dataset.editRevision) sibling.elements.status.value = saved.status;
+            if (sibling.id === "knowledge-rule-review") {
+              // A note-only draft must not preselect an old approval after a
+              // spec change. Preserve any independently chosen review status.
+              const status = sibling.elements.status;
+              if (!sibling.dataset.editRevision || status.value === sibling.dataset.savedStatus) status.value = saved.status;
+              sibling.dataset.savedStatus = saved.status;
+            }
           }
         }
         state.editorDirty = true;
@@ -225,6 +262,7 @@ if (typeof document !== "undefined") {
     const buttons = [...form.querySelectorAll('button[type="submit"]')];
     buttons.forEach(b => { b.disabled = true; });
     form.querySelector(".dialog-error")?.remove();
+    form.querySelector(".draft-saved")?.remove();
     try { await action(); } catch (error) { dialogError(form,error.message); }
     finally { buttons.forEach(b => { b.disabled = false; }); }
   }
@@ -264,8 +302,10 @@ if (typeof document !== "undefined") {
     return true;
   }
   function discardFilterDraft() {
+    if (state.settingsDirty && !confirm("模型设置尚未保存。确定放弃这些修改吗？")) return false;
     const knowledgeDirty = state.view === "knowledge" && typeof TEKnowledge !== "undefined" && TEKnowledge.hasFilterDraft?.();
     if ((state.filtersDirty || knowledgeDirty) && !confirm("筛选条件尚未应用。确定放弃这些筛选修改吗？")) return false;
+    state.settingsDirty = false;
     state.filtersDirty = false;
     if (knowledgeDirty) TEKnowledge.clearFilterDraft();
     return true;
@@ -289,7 +329,7 @@ if (typeof document !== "undefined") {
     let page = 1;
     while (true) {
       const params = new URLSearchParams(Object.entries(queue.filters).filter(([,v]) => v));
-      params.set("page",page); params.set("page_size",100);
+      params.set("page",page); params.set("page_size",100); params.set("view","ids");
       const data = await api("/api/cases?" + params);
       if (queue !== state.queue || serial !== detailSerial) return;
       const next = data.items.find(c => !queue.seen.has(c.id));
@@ -339,7 +379,7 @@ if (typeof document !== "undefined") {
       state.activeRuns = activeNow;
       let html;
       if (view === "cases") {
-        const params = filterParams(); params.set("page",state.casePage);
+        const params = filterParams(); params.set("page",state.casePage); params.set("view","summary");
         let data = await read("/api/cases?" + params);
         if (serial !== state.serial) return;
         const lastPage = Math.max(1,Math.ceil(data.total / data.page_size));
@@ -364,7 +404,7 @@ if (typeof document !== "undefined") {
         html = await TEKnowledge.renderView(api, controller.signal, options.keepKnowledgeDetail);
       } else if (view === "settings") {
         const settings = await read("/api/settings");
-        if (serial !== state.serial) return;
+        if (serial !== state.serial || state.settingsDirty) return;
         state.boot.settings = settings; html = renderSettings();
       } else if (view === "plans") html = renderPlans();
       else if (view === "runs") html = renderRuns();
@@ -373,8 +413,16 @@ if (typeof document !== "undefined") {
       // A background poll that would produce identical markup leaves the DOM alone,
       // so scroll position and focus survive the 7-second tick.
       if (!(options.poll && view === renderedView && html === renderedHtml)) {
-        if (renderedView === "cases") invalidateProductionPreview();
+        // Keep raw production input in its original DOM nodes during case-only
+        // refreshes. Never serialize it into the generated markup or storage.
+        const production = renderedView === "cases" && view === "cases" ? $("#production-text")?.closest?.("details") : null;
+        if (renderedView === "cases" && !production) invalidateProductionPreview();
         $("#content").innerHTML = html;
+        if (production) {
+          const next = $("#production-text").closest("details");
+          production.querySelector("summary").textContent = next.querySelector("summary").textContent;
+          next.replaceWith(production);
+        }
         renderedView = view; renderedHtml = html;
       }
       if (view === "cases") {
@@ -446,7 +494,7 @@ if (typeof document !== "undefined") {
         <div class="actions"><button type="button" data-export="csv" data-scope="selected"${state.selected.size ? "" : " disabled"}>导出选中 CSV</button><button type="button" data-export="jsonl" data-scope="selected"${state.selected.size ? "" : " disabled"}>导出选中 JSONL</button></div>
         <p class="selection-note">勾选跨页保留，切换筛选不清除；导出选中包含全部勾选案例，最多 200 条。</p>
       </div>
-      ${data.items.length ? `<div class="table-wrap"><table><thead><tr><th><span class="sr-only">选择</span></th><th>语言对 / 内容</th><th>原文 → 错误译文</th><th>错误 / 翻译归属</th><th>来源 / 日期</th><th>状态</th><th><span class="sr-only">操作</span></th></tr></thead><tbody>${data.items.map(c => `<tr${state.selected.has(c.id) ? ' class="is-selected"' : ""}><td><label class="check"><input type="checkbox" data-select-case="${e(c.id)}"${state.selected.has(c.id) ? " checked" : ""} aria-label="选择案例：${e(short(c.source_text,60))}"></label></td><td class="nowrap"><b>${e(c.source_lang)} → ${e(c.target_lang)}</b><div class="cell-meta">${e(b.content_types[c.content_type])} · ${e(c.region === "unknown" ? "地区未知" : c.region)}</div></td><td><div class="pair-text">${e(short(c.source_text))}<div class="target">${e(short(c.translated_text))}</div></div></td><td>${e(b.error_types[c.error_type])}<div class="cell-meta">${e(b.origins[c.translation_origin])}</div><div class="cell-meta">${e([c.tool_name,c.model_name].filter(Boolean).join(" / ") || "工具 / 模型未披露")}</div></td><td><div class="cell-title">${link(c.source_url,short(c.source_title,75))}</div><div class="cell-meta">${e(c.published_date || "发布日期未知")} · ${c.evidence.length} 份证据</div></td><td>${badge(c.status,b.statuses)}<div class="cell-meta">${e(analysisNames[c.analysis_basis])}</div>${c.status === "verified" ? `<div class="cell-meta">${trainingBlockers(c).length ? "训练待补：" + e(trainingBlockers(c).join("；")) : "可导出训练"}</div>` : ""}</td><td><button data-case="${e(c.id)}">查看 / 复核</button></td></tr>`).join("")}</tbody></table></div>${pagination(data,"cases")}` : empty("当前范围暂无案例","请调整筛选，或先运行采集计划。没有完整双语证据的网页会进入“来源与线索”。")}
+      ${data.items.length ? `<div class="table-wrap"><table><thead><tr><th><span class="sr-only">选择</span></th><th>语言对 / 内容</th><th>原文 → 错误译文</th><th>错误 / 翻译归属</th><th>来源 / 日期</th><th>状态</th><th><span class="sr-only">操作</span></th></tr></thead><tbody>${data.items.map(c => `<tr${state.selected.has(c.id) ? ' class="is-selected"' : ""}><td><label class="check"><input type="checkbox" data-select-case="${e(c.id)}"${state.selected.has(c.id) ? " checked" : ""} aria-label="选择案例：${e(short(c.source_text,60))}"></label></td><td class="nowrap"><b>${e(c.source_lang)} → ${e(c.target_lang)}</b><div class="cell-meta">${e(b.content_types[c.content_type])} · ${e(c.region === "unknown" ? "地区未知" : c.region)}</div></td><td><div class="pair-text">${e(short(c.source_text))}<div class="target">${e(short(c.translated_text))}</div></div></td><td>${e(b.error_types[c.error_type])}<div class="cell-meta">${e(b.origins[c.translation_origin])}</div><div class="cell-meta">${e([c.tool_name,c.model_name].filter(Boolean).join(" / ") || "工具 / 模型未披露")}</div></td><td><div class="cell-title">${link(c.source_url,short(c.source_title,75))}</div><div class="cell-meta">${e(c.published_date || "发布日期未知")} · ${e(c.evidence_count ?? c.evidence?.length ?? 0)} 份证据</div></td><td>${badge(c.status,b.statuses)}<div class="cell-meta">${e(analysisNames[c.analysis_basis])}</div>${c.status === "verified" ? `<div class="cell-meta">${trainingBlockers(c).length ? "训练待补：" + e(trainingBlockers(c).join("；")) : "可导出训练"}</div>` : ""}</td><td><button data-case="${e(c.id)}">查看 / 复核</button></td></tr>`).join("")}</tbody></table></div>${pagination(data,"cases")}` : empty("当前范围暂无案例","请调整筛选，或先运行采集计划。没有完整双语证据的网页会进入“来源与线索”。")}
     </section>
 `;
   }
@@ -509,6 +557,9 @@ if (typeof document !== "undefined") {
     if (index < 0) return "";
     return `<div class="review-navigation"><span>本页第 ${index + 1} / ${state.pageIds.length} 条<span class="muted"> · Ctrl+← / Ctrl+→</span></span><div class="actions"><button type="button" data-case-step="-1" title="上一条（Ctrl+←）"${index === 0 ? " disabled" : ""}>上一条</button><button type="button" data-case-step="1" title="下一条（Ctrl+→）"${index === state.pageIds.length - 1 ? " disabled" : ""}>下一条</button></div></div>`;
   }
+  function caseReviewSummary(c) {
+    return `${badge(c.status,state.boot.statuses)}<span class="badge">${e(methodNames[c.extraction_method])}</span><span class="muted">分析：${e(analysisNames[c.analysis_basis])} · 提取模型：${e(c.extractor_model || "无")} · 版本 ${e(c.version)}</span>`;
+  }
   async function openCase(identifier, keepQueue=false) {
     if (!discardDraft("editor")) return;
     if (typeof TEKnowledge !== "undefined") TEKnowledge.cancelDetails();
@@ -521,7 +572,18 @@ if (typeof document !== "undefined") {
     state.activeCase = c;
     const initialReviewer = c.reviewer || defaultReviewer();
     $("#editor-title").textContent = state.queue ? "连续复核 · 案例详情" : "案例详情与复核";
-    $("#editor-body").innerHTML = `<div class="pill-line">${badge(c.status,state.boot.statuses)}<span class="badge">${e(methodNames[c.extraction_method])}</span><span class="muted">分析：${e(analysisNames[c.analysis_basis])} · 提取模型：${e(c.extractor_model || "无")} · 版本 ${c.version}</span></div>${c.warnings.length ? `<div class="help-box">${c.warnings.map(e).join("<br>")}</div>` : ""}<h3>来源证据</h3>${c.evidence.map(item => `<div class="evidence"><div>${link(item.url,item.title)} <button type="button" data-article="${item.article_id}" data-case-evidence="true">定位缓存正文</button></div><div class="cell-meta">发布：${e(item.published_date || "未知")}（${e(item.date_basis)}） · 采集：${time(item.collected_at)} · SHA-256 ${e(item.content_hash.slice(0,16))}…</div><blockquote>${e(item.evidence_quote)}</blockquote></div>`).join("")}<form id="case-form" data-id="${c.id}" data-version="${c.version}" class="section-gap"><div id="review-readiness" class="help-box review-readiness" role="status">${readiness({...c, reviewer:initialReviewer},c.status)}</div>${caseFields(c)}<fieldset class="form-section section-gap"><legend>人工复核</legend><div class="form-grid">${select("status","状态",state.boot.statuses,c.status,null)}${input("reviewer","复核人",initialReviewer)}<div class="full">${textarea("review_note","复核说明（否决 / 修改已复核案例时必填）",c.review_note || "",2)}</div><div class="full">${check("holdout","保留测试：同源文档 / 同原文关联案例全部进入测试组",c.holdout)}</div></div><p class="form-note">确认案例需已知语言对、原因分析、预防建议和复核人。工具 / 模型可保持未知。来源引用须能在缓存正文定位。来源引文、原因分析和预防建议需分别核对；有引文不等于分析已确认。正确译文只在复核后用于训练。保留测试标记会影响全库关联案例；这些案例只进入测试集，训练集可能为空。</p></fieldset><div class="form-footer"><button type="button" data-close="editor">关闭</button><button type="submit" class="primary">保存复核</button>${c.status === "pending" || state.queue ? `<button type="submit" class="primary" name="review-next" value="yes">保存并复核下一条</button>` : ""}</div></form>${history.length ? `<details><summary>修订历史（最近 ${history.length} 次）</summary>${history.map(item => `<div class="evidence">${time(item.created)} · ${e(item.reviewer || "未署名")} · v${item.before.version} → v${item.after_version}<p>${e(item.note || "无说明")}</p><details><summary>查看修订前内容</summary><pre class="source-text">${e(JSON.stringify(Object.fromEntries(caseKeys.map(k => [k,item.before[k]])),null,2))}</pre></details></div>`).join("")}</details>` : ""}`;
+    $("#editor-body").innerHTML = `<div id="case-review-summary" class="pill-line">${caseReviewSummary(c)}</div>
+      ${c.warnings.length ? `<div class="help-box">${c.warnings.map(e).join("<br>")}</div>` : ""}
+      <h3>来源证据</h3>${c.evidence.map(item => `<div class="evidence"><div>${link(item.url,item.title)} <button type="button" data-article="${e(item.article_id)}" data-case-evidence="true">定位缓存正文</button></div><div class="cell-meta">发布：${e(item.published_date || "未知")}（${e(item.date_basis)}） · 采集：${time(item.collected_at)} · SHA-256 ${e(item.content_hash.slice(0,16))}…</div><blockquote>${e(item.evidence_quote)}</blockquote></div>`).join("")}
+      <form id="case-form" data-id="${e(c.id)}" data-version="${e(c.version)}" class="section-gap">
+        <div id="review-readiness" class="help-box review-readiness" role="status">${readiness({...c, reviewer:initialReviewer},c.status)}</div>${caseFields(c)}
+        <fieldset class="form-section section-gap"><legend>人工复核</legend>
+          <div class="form-grid">${select("status","状态",state.boot.statuses,c.status,null)}${input("reviewer","复核人",initialReviewer)}<div class="full">${textarea("review_note","复核说明（否决 / 修改已复核案例时必填）",c.review_note || "",2)}</div><div class="full">${check("holdout","保留测试：同源文档 / 同原文关联案例全部进入测试组",c.holdout)}</div></div>
+          <p class="form-note">确认案例需已知语言对、原因分析、预防建议和复核人。工具 / 模型可保持未知。来源引用须能在缓存正文定位。来源引文、原因分析和预防建议需分别核对；有引文不等于分析已确认。正确译文只在复核后用于训练。保留测试标记会影响全库关联案例；这些案例只进入测试集，训练集可能为空。</p>
+        </fieldset>
+        <div class="form-footer"><button type="button" data-close="editor">关闭</button><button type="submit" class="primary">保存复核</button>${c.status === "pending" || state.queue ? `<button type="submit" class="primary" name="review-next" value="yes">保存并复核下一条</button>` : ""}</div>
+      </form>
+      ${history.length ? `<details><summary>修订历史（最近 ${history.length} 次）</summary>${history.map(item => `<div class="evidence">${time(item.created)} · ${e(item.reviewer || "未署名")} · v${item.before.version} → v${item.after_version}<p>${e(item.note || "无说明")}</p><details><summary>查看修订前内容</summary><pre class="source-text">${e(JSON.stringify(Object.fromEntries(caseKeys.map(k => [k,item.before[k]])),null,2))}</pre></details></div>`).join("")}</details>` : ""}`;
     $("#editor-body").insertAdjacentHTML("afterbegin",`<div id="case-navigation">${reviewNavigation(c)}</div>`);
     $("#editor").showModal();
     $("#editor").scrollTop = 0;
@@ -548,6 +610,9 @@ if (typeof document !== "undefined") {
     $("#source-search-result").textContent = !TE.normalized(query) ? "显示完整缓存正文。" : result.count ? `找到 ${result.count} 处匹配${result.count > result.shown ? `，已高亮前 ${result.shown} 处` : ""}。请结合上下文判断。` : "未能在此份正文中定位。请检查引文，或查看此案例的其他来源证据。";
     $("#source-match-1")?.scrollIntoView({block:"center",behavior:"smooth"});
   }
+  function productionReviewSummary(item) {
+    return `${badge(item.approval || "pending",productionApprovals)}<span class="muted">版本 ${e(item.version || 1)} · 人工清单条目 · 不进入训练导出</span>`;
+  }
   function openProductionReview(identifier) {
     const item = (state.productionItems?.items || []).find(row => row.id === identifier);
     if (!item || !discardDraft("editor")) return;
@@ -556,7 +621,13 @@ if (typeof document !== "undefined") {
     state.activeCase = null; state.queue = null; state.editorDirty = false;
     const reviewer = item.reviewer || defaultReviewer();
     $("#editor-title").textContent = "核对生产脱敏实例";
-    $("#editor-body").innerHTML = `<div class="pill-line">${badge(item.approval || "pending",productionApprovals)}<span class="muted">版本 ${e(item.version || 1)} · 人工清单条目 · 不进入训练导出</span></div><div class="evidence"><strong>脱敏后内容</strong><pre class="source-text">${e(item.text)}</pre></div><form id="production-review-form" data-id="${e(item.id)}" data-version="${e(item.version || 1)}" class="section-gap"><div class="form-grid">${select("approval","清单状态",productionApprovals,item.approval || "pending",null)}${input("language_pair","语言对（可选，如 en>zh）",item.language_pair || "")}${input("reviewer","复核人",reviewer,"text","required")}<div class="full">${textarea("review_note","核对或归档说明（归档时必填）",item.review_note || "",2)}</div></div><p class="form-note">已核对条目在导出清单中标为 approved，待复核标为 candidate，已归档不再导出；所有条目始终保持人工清单用途，不能据此自动判定。</p><div class="form-footer"><button type="button" data-close="editor">关闭</button><button type="submit" class="primary">保存核对</button></div></form>`;
+    $("#editor-body").innerHTML = `<div id="production-review-summary" class="pill-line">${productionReviewSummary(item)}</div>
+      <div class="evidence"><strong>脱敏后内容</strong><pre class="source-text">${e(item.text)}</pre></div>
+      <form id="production-review-form" data-id="${e(item.id)}" data-version="${e(item.version || 1)}" class="section-gap">
+        <div class="form-grid">${select("approval","清单状态",productionApprovals,item.approval || "pending",null)}${input("language_pair","语言对（可选，如 en>zh）",item.language_pair || "")}${input("reviewer","复核人",reviewer,"text","required")}<div class="full">${textarea("review_note","核对或归档说明（归档时必填）",item.review_note || "",2)}</div></div>
+        <p class="form-note">已核对条目在导出清单中标为 approved，待复核标为 candidate，已归档不再导出；所有条目始终保持人工清单用途，不能据此自动判定。</p>
+        <div class="form-footer"><button type="button" data-close="editor">关闭</button><button type="submit" class="primary">保存核对</button></div>
+      </form>`;
     $("#editor").showModal();
   }
   function jumpCommands() {
@@ -588,7 +659,10 @@ if (typeof document !== "undefined") {
     $("#quick-jump-input")?.focus?.();
   }
   async function loadProductionList() {
-    state.productionItems = await api("/api/production");
+    const serial = ++productionListSerial;
+    const data = await api("/api/production");
+    if (serial !== productionListSerial) return;
+    state.productionItems = data;
     const box = $("#production-list-box");
     if (box) box.innerHTML = renderProductionList();
   }
@@ -679,12 +753,16 @@ if (typeof document !== "undefined") {
         const body = Object.fromEntries(data.entries());
         body.max_output_tokens = Number(body.max_output_tokens); body.json_mode = data.has("json_mode"); body.clear_key = data.has("clear_key");
         const box = $("#model-test-result");
+        const revision = ++settingsRevision;
+        const current = () => revision === settingsRevision && form.isConnected !== false;
         if (box) { box.hidden = false; box.textContent = "正在执行单次离线样本探针（不自动重试）…"; }
         try {
           const probe = await api("/api/settings/test", "POST", body);
+          if (!current()) return;
           if (box) box.textContent = probe.message;
           notice(probe.message);
         } catch (error) {
+          if (!current()) return;
           if (box) box.textContent = "探针未通过：" + error.message;
           throw error;
         }
@@ -762,10 +840,11 @@ if (typeof document !== "undefined") {
         }
         invalidateProductionPreview();
         if ($("#production-text")) $("#production-text").value = "";
+        if ($("#production-names")) $("#production-names").value = "";
         const box = $("#production-preview"); if (box) { box.textContent = ""; box.hidden = true; }
         if (state.productionItems) await loadProductionList();
         notice("生产实例已写入，状态为待复核，不会进入训练导出。");
-        await refresh();
+        if (state.view === "cases" && !state.filtersDirty) await refresh();
       }
       else if (button.dataset.action === "production-list") {
         await loadProductionList();
@@ -801,18 +880,18 @@ if (typeof document !== "undefined") {
       if (typeof TEKnowledge !== "undefined" && await TEKnowledge.handleSubmit(form, knowledgeContext)) return;
       const data = new FormData(form);
       if (form.id === "plan-form") {
-        const id = form.dataset.id;
+        const id = form.dataset.id, run = event.submitter?.name === "save-run";
+        const tracked = knowledgeContext.trackEditor(form);
         const saved = await api(id ? `/api/plans/${id}` : "/api/plans",id ? "PUT" : "POST",planPayload(form));
         // If enqueue fails, retain the saved id and form so retry updates this
         // plan instead of accidentally creating a duplicate.
         form.dataset.id = saved.id || id || "";
-        if (event.submitter?.name === "save-run") {
+        if (run) {
           try { await api(`/api/plans/${form.dataset.id}/run`,"POST"); }
           catch (error) { throw new Error(`计划已保存，但本次启动未成功：${error.message} 可修改后重试，或关闭窗口查看运行记录。`); }
-          state.editorDirty = false; $("#editor").close(); notice("计划已保存，采集任务已加入队列。"); await navigate("runs");
-          return;
         }
-        state.editorDirty = false; $("#editor").close(); notice("采集计划已保存。"); await navigate("plans");
+        if (!finishEditorSave(form,tracked,saved,run ? "计划已保存，采集任务已加入队列。" : "采集计划已保存。")) return;
+        if (discardFilterDraft()) await navigate(run ? "runs" : "plans");
       } else if (form.id === "case-filters") {
         if (data.get("start_date") && data.get("end_date") && data.get("start_date") > data.get("end_date")) throw new Error("发布日期起始日期不能晚于结束日期。");
         state.filters = {...Object.fromEntries(data.entries()), run_id: state.filters.run_id || ""}; state.casePage = 1; await refresh();
@@ -821,10 +900,24 @@ if (typeof document !== "undefined") {
       } else if (form.id === "article-filters") {
         state.articleStatus = data.get("status"); state.articlePlan = data.get("plan_id"); state.articlePage = 1; await refresh();
       } else if (form.id === "model-settings") {
+        const serial = state.serial, revision = form.dataset.editRevision;
         const body = Object.fromEntries(data.entries());
         body.max_output_tokens = Number(body.max_output_tokens); body.json_mode = data.has("json_mode"); body.clear_key = data.has("clear_key");
-        state.boot.settings = await api("/api/settings","PUT",body); notice("模型设置已保存，密钥不会读回浏览器。"); await refresh();
+        const saved = await api("/api/settings","PUT",body);
+        if (serial !== state.serial || form.isConnected === false) return;
+        state.boot.settings = saved;
+        if (revision !== form.dataset.editRevision) {
+          const key = form.elements?.api_key;
+          if (key && key.value === body.api_key) key.value = "";
+          notice("模型设置已保存。保存期间的新修改已保留，尚未保存。");
+          return;
+        }
+        state.settingsDirty = false;
+        ++settingsRevision;
+        $("#content").innerHTML = renderedHtml = renderSettings();
+        notice("模型设置已保存，密钥不会读回浏览器。");
       } else if (form.id === "production-review-form") {
+        const tracked = knowledgeContext.trackEditor(form);
         const reviewer = String(data.get("reviewer") || "").trim();
         const payload = {
           version: Number(form.dataset.version || 1),
@@ -833,12 +926,11 @@ if (typeof document !== "undefined") {
           review_note: String(data.get("review_note") || "").trim(),
           language_pair: String(data.get("language_pair") || "").trim(),
         };
-        await api(`/api/production/${encodeURIComponent(form.dataset.id)}`, "PUT", payload);
+        const saved = await api(`/api/production/${encodeURIComponent(form.dataset.id)}`, "PUT", payload);
         rememberReviewer(reviewer);
-        state.editorDirty = false; $("#editor").close();
-        await loadProductionList();
-        notice("生产实例核对状态已保存。");
-        await refresh();
+        finishEditorSave(form,tracked,saved,"生产实例核对状态已保存。");
+        try { await loadProductionList(); }
+        catch (error) { notice("生产实例核对状态已保存，但列表刷新失败：" + error.message,true); }
       } else if (form.id === "case-form" || form.id === "manual-case") {
         const body = Object.fromEntries(caseKeys.map(key => [key,data.get(key) || ""]));
         const manual = form.id === "manual-case", owner = manual ? state.activeArticle : state.activeCase;
@@ -866,9 +958,10 @@ if (typeof document !== "undefined") {
           if (!manual) {
             form.dataset.version = String(result.version);
             state.activeCase = result;
+            $("#case-review-summary").innerHTML = caseReviewSummary(result);
             updateReadiness(form);
           }
-          notice(message + "保存期间的新修改已保留，尚未保存；请核对后再次保存。");
+          retainedDraft(form,message);
           await refresh(); return;
         }
         state[manual ? "articleDirty" : "editorDirty"] = false;
@@ -916,6 +1009,13 @@ if (typeof document !== "undefined") {
     }
     const form = target.closest?.("form");
     if (!form) return;
+    if (form.id === "model-settings" && form.isConnected !== false) {
+      state.settingsDirty = true;
+      form.dataset.editRevision = String(++settingsRevision);
+      const result = $("#model-test-result");
+      if (result) { result.hidden = true; result.textContent = ""; }
+      return;
+    }
     if (typeof TEKnowledge !== "undefined" && TEKnowledge.updateFilterDraft?.(form)) {
       const draftNote = $("#knowledge-filter-draft");
       if (draftNote) draftNote.hidden = !TEKnowledge.hasFilterDraft();
@@ -975,7 +1075,7 @@ if (typeof document !== "undefined") {
     openCase(next);
   });
   if (typeof window !== "undefined") window.addEventListener("beforeunload",event => {
-    if (state.editorDirty || state.articleDirty) { event.preventDefault(); event.returnValue = ""; }
+    if (state.editorDirty || state.articleDirty || state.settingsDirty) { event.preventDefault(); event.returnValue = ""; }
   });
   refresh();
   let lastPollAt = 0;

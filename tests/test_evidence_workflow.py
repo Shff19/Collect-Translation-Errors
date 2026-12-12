@@ -3,6 +3,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -79,6 +80,48 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("原文、错误译文及引文", response.json()["detail"])
         self.assertEqual(self.store.get("case", case["id"]), case)
+
+    def test_failed_organization_rolls_back_review_revision_and_rule_support(self):
+        case = self.add_sources([" ".join([CASE_TEXT, ATTRIBUTION, ANALYSIS])])
+        knowledge = self.app.state.knowledge
+        knowledge.organize()
+        prior = self.store.all("knowledge_item")
+        with patch.object(knowledge, "_build_rules", side_effect=ValueError("整理中断")):
+            response = self.review(case, error_type="negation")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("整理中断", response.text)
+        self.assertEqual(self.store.get("case", case["id"]), case)
+        self.assertEqual(self.store.all("revision"), [])
+        self.assertEqual(self.store.all("knowledge_item"), prior)
+        saved = self.review(case, error_type="negation")
+        self.assertEqual(saved.status_code, 200)
+        detail = self.client.get("/api/cases/" + case["id"]).json()
+        self.assertEqual(detail["case"]["version"], case["version"] + 1)
+        self.assertEqual([r["before"] for r in detail["history"]], [case])
+        self.assertEqual(self.store.all("knowledge_rule")[0]["support_reviewed"], 1)
+        # A stale form is a version conflict even if it also contains an invalid quote.
+        self.assertEqual(self.review(case, source_text="no longer valid").status_code, 409)
+
+    def test_failed_manual_entry_can_retry_without_changing_lead_or_run(self):
+        article = self.store.save_article({
+            "url": "https://example.com/lead", "plan_id": "p", "run_id": "run", "status": "lead",
+            "title": "Offline lead", "collected_at": now(), "text": CASE_TEXT, "content_hash": "hash",
+        })
+        knowledge = self.app.state.knowledge
+        knowledge.organize()
+        before = self.store.all("knowledge_item")
+        url = "/api/articles/" + article["id"] + "/cases"
+        with patch.object(knowledge, "_build_rules", side_effect=ValueError("整理中断")):
+            response = self.client.post(url, headers=self.headers, json=RAW_CASE)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.store.all("case"), [])
+        self.assertEqual(self.store.get("article", article["id"]), article)
+        self.assertEqual(self.store.all("run_result")[0]["case_ids"], [])
+        self.assertEqual(self.store.all("knowledge_item"), before)
+        retry = self.client.post(url, headers=self.headers, json=RAW_CASE)
+        self.assertTrue(retry.json()["inserted"])
+        self.assertEqual(self.store.all("run_result")[0]["case_ids"], [retry.json()["case"]["id"]])
+        self.assertEqual(self.store.get("knowledge_item", before[0]["id"])["status"], "deprecated")
 
 
 class PublicationScopeTests(unittest.TestCase):

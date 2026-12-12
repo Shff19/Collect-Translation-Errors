@@ -208,6 +208,52 @@ class V120LLMRulesTests(unittest.TestCase):
         self.assertEqual(eval_lines[0]["bad_translation"], "Sure, here is the translation: 点击按钮保存 100%。")
         self.assertEqual(eval_lines[0]["good_translation"], "点击 {btn} 可节省 10%。")
 
+    def test_interleaved_evaluation_rows_preserve_order_risk_and_review_on_reimport(self):
+        store, knowledge = self.app.state.store, self.app.state.knowledge
+        first = self._add_observed()["item"]
+        reviewed = knowledge.review("knowledge_item", first["id"], first["version"], "reviewed", "甲", "核对")
+        rows = [
+            {"pair": "en>zh", "source": source, "hypothesis": f"输出 {i}", "domain": "medical",
+             "severity": "critical" if i == 2 else "minor", "id": str(i), "taxonomy_code": "accuracy.omission"}
+            for i, source in enumerate([first["source_text"], "Value 42", first["source_text"], "Value  42", first["source_text"]])
+        ]
+        content = "\n".join(json.dumps(row) for row in rows).encode()
+        preview = knowledge.preview(content, "variants.jsonl")
+        self.assertEqual(preview["summary"]["duplicates"], 4)
+        result = knowledge.commit(preview["preview_id"])
+        self.assertEqual((result["inserted"], result["merged"]), (1, 4))
+        new, old = store.all("knowledge_item")
+        self.assertEqual(new["source_text"], "Value 42")
+        self.assertEqual(new["translated_text"], "输出 1")
+        self.assertEqual([s["row"] for s in new["sources"]], [2, 4])
+        self.assertEqual(new["version"], 2)
+        self.assertTrue(new["conflicting_sources"])
+        self.assertEqual(old["translated_text"], reviewed["translated_text"])
+        self.assertEqual(old["reviews"], reviewed["reviews"])
+        self.assertEqual(old["version"], reviewed["version"] + 3)
+        self.assertEqual(old["status"], "pending")
+        self.assertTrue(old["require_second_review"])
+        self.assertEqual([s["external_id"] for s in old["sources"][1:]], ["0", "2", "4"])
+        again = knowledge.commit(knowledge.preview(content, "renamed.jsonl")["preview_id"])
+        self.assertEqual((again["inserted"], again["merged"]), (0, 5))
+        self.assertEqual(store.all("knowledge_item"), [new, old])
+
+    def test_rule_aggregation_and_matrix_use_the_same_named_models(self):
+        knowledge = self.app.state.knowledge
+        rows = [{"source": f"word {i}", "hypothesis": "译文", "pair": "en>zh", "entry_type": kind,
+                 "model": model, "taxonomy_code": "accuracy.omission"} for i, (kind, model) in enumerate([
+                     ("reported", "来源未披露"), ("observed", "N/A"), ("reconstructed", "Fictional"),
+                     ("reported", "Known"), ("observed", "Known")])]
+        content = "\n".join(json.dumps(row) for row in rows).encode()
+        knowledge.commit(knowledge.preview(content, "models.jsonl")["preview_id"])
+        matrix = self.client.get("/api/analytics/matrix").json()
+        models = {row["model"]: row["total"] for row in matrix["model_matrix"]}
+        self.assertEqual(models, {"Known": 2})
+        rule = self.app.state.store.all("knowledge_rule")[0]
+        self.assertEqual(rule["models_reported"], models)
+        self.assertEqual(rule["support_total"], 5)
+        self.assertEqual(self.client.get("/api/knowledge/items", params={"q": "Fictional"}).json()["total"], 1)
+
     def test_jsonl_evaluation_log_import_preview_and_commit(self):
         lines = [
             json.dumps({
@@ -405,6 +451,36 @@ class V120LLMRulesTests(unittest.TestCase):
         independent = store.put("knowledge_item", {**base, "entry_type": "observed", "source_text": "Independent sample"})
         response = self.client.get("/api/export/eval-pairs?case_ids=selected-case&include_knowledge=true")
         self.assertEqual([json.loads(line)["id"] for line in response.text.splitlines()], [independent["id"]])
+
+    def test_exported_eval_pairs_reimport_as_pending_knowledge_with_distinct_provenance(self):
+        store, knowledge = self.app.state.store, self.app.state.knowledge
+        original = store.put("case", {"source_lang": "en", "target_lang": "zh", "status": "verified",
+            "source_text": "Keep dry", "translated_text": "保持湿润", "corrected_text": "保持干燥",
+            "model_name": "", "extractor_model": "Not the translator", "error_type": "mistranslation",
+            "content_type": "technical", "version": 1, "evidence": []})
+        item = self._add_observed()["item"]
+        knowledge.review("knowledge_item", item["id"], item["version"], "reviewed", "甲", "已核对")
+        export = self.client.get("/api/export/eval-pairs?include_knowledge=true")
+        self.assertEqual(export.status_code, 200)
+        self.assertEqual(len(export.content.splitlines()), 2)
+        preview = knowledge.preview(export.content, "eval-pairs.jsonl")
+        self.assertEqual(preview["errors"], [])
+        by_id = {x["external_id"]: x for x in preview["samples"]}
+        for record in (original, item):
+            imported = by_id[record["id"]]
+            self.assertEqual(imported["status"], "pending")
+            for field in ("source_text", "translated_text", "corrected_text"):
+                self.assertEqual(imported[field], record[field])
+        self.assertEqual(by_id[original["id"]]["entry_type"], "reported")
+        self.assertEqual(by_id[original["id"]]["model_reported"], "")
+        self.assertEqual(by_id[original["id"]]["taxonomy_code"], "accuracy.mistranslation")
+        self.assertEqual(by_id[item["id"]]["entry_type"], "observed")
+        self.assertEqual(by_id[item["id"]]["model_reported"], item["model_reported"])
+        private = json.loads(export.content.splitlines()[0])
+        private["instance_kind"] = " PRODUCTION "
+        blocked = knowledge.preview(json.dumps(private).encode(), "private.jsonl")
+        self.assertFalse(blocked["can_commit"])
+        self.assertIn("脱敏", blocked["errors"][0]["message"])
 
 
 if __name__ == "__main__":

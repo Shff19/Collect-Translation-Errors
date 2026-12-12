@@ -268,6 +268,141 @@ class CollectionPipelineTests(unittest.TestCase):
         self.assertIn(URL, self.store.seen_urls(first["id"]))
         self.assertEqual(len(self.store.all("case")), 3)
 
+    def test_shared_snapshot_uses_each_plans_own_completion_and_requested_url(self):
+        rows = [{**RAW, "source_text": f"Keep dry {i}"} for i in range(2)]
+        page = Page(URL, json.dumps({"translation_errors": rows}).encode(), "application/json")
+        alias_a, alias_b = URL + "?via=first", URL + "?via=second"
+        first, runner, _ = self.run_plan(Plan(search="none", page_urls=[alias_a]), lambda _: page)
+        second = self.store.save_plan(Plan(search="none", page_urls=[alias_b], max_cases=1))
+        self.assertEqual(self.execute(first, runner)["counts"]["new_cases"], 2)
+        self.assertEqual(self.execute(second, runner)["counts"]["duplicates"], 1)
+        self.assertEqual(self.store.seen_urls(first["id"]), {alias_a, URL})
+        self.assertEqual(self.store.seen_urls(second["id"]), set())
+        self.assertEqual(self.execute(first, runner)["counts"]["fetched"], 0)
+        self.assertEqual(self.execute(second, runner)["counts"]["duplicates"], 1)
+        self.assertEqual(self.store.seen_urls(second["id"]), {alias_b, URL})
+
+    def test_redirect_aliases_do_not_alternate_paid_calls_across_runs(self):
+        aliases = [URL + "?a", URL + "?b"]
+        page = Page(URL, TEXT.encode(), "text/plain")
+        plan = Plan(search="none", page_urls=aliases, use_llm=True)
+        saved, runner, model = self.run_plan(plan, lambda _: page, Mock(return_value=[RAW]))
+        first = self.execute(saved, runner)
+        self.assertEqual(first["counts"]["fetched"], 2)
+        self.assertEqual(self.store.seen_urls(saved["id"]), {URL, *aliases})
+        for _ in range(3):
+            self.assertEqual(self.execute(saved, runner)["counts"]["fetched"], 0)
+        self.assertEqual(model.call_count, 1)
+        # A new alias needs one fetch to establish the snapshot, not another extraction.
+        self.store.save_plan(plan.model_copy(update={"page_urls": [*aliases, URL + "?c"]}), saved["id"])
+        discovered = self.execute(saved, runner)
+        self.assertEqual(discovered["counts"]["fetched"], 1)
+        self.assertEqual(discovered["counts"]["duplicates"], 0)
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(self.execute(saved, runner)["counts"]["fetched"], 0)
+        # A different snapshot at the same destination still needs extraction.
+        page = Page(URL, (TEXT + "\nUpdated").encode(), "text/plain")
+        self.store.save_plan(plan.model_copy(update={"page_urls": [URL + "?d"]}), saved["id"])
+        self.assertEqual(self.execute(saved, runner)["counts"]["duplicates"], 1)
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(len(self.store.all("case")[0]["evidence"]), 2)
+
+    def test_resume_only_skips_pairs_received_on_this_plan_and_snapshot(self):
+        rows = [{**RAW, "source_text": f"Keep dry {i}"} for i in range(2)]
+        def get(url):
+            data = rows if url == URL else rows[1:]
+            return Page(url, json.dumps({"translation_errors": data}).encode(), "application/json")
+        first, runner, _ = self.run_plan(Plan(search="none", page_urls=[URL + "2", URL], max_cases=1), get)
+        self.execute(first, runner)  # second pair, other article
+        self.execute(first, runner)  # first pair, partial article
+        other = self.store.save_plan(Plan(search="none", page_urls=[URL]))
+        self.execute(other, runner)  # both pairs now have both the plan and the article, separately
+        resumed = self.execute(first, runner)
+        self.assertEqual(resumed["counts"]["duplicates"], 1)
+        cases = self.store.query_cases({"run_id": resumed["id"]})["items"]
+        self.assertEqual([c["source_text"] for c in cases], [rows[1]["source_text"]])
+        self.assertIn(URL, self.store.seen_urls(first["id"]))
+
+    def test_failed_case_write_does_not_advance_the_resumption_point(self):
+        page = Page(URL, json.dumps({"translation_errors": [RAW]}).encode(), "application/json")
+        saved, runner, _ = self.run_plan(Plan(search="none", page_urls=[URL]), lambda _: page)
+        original = self.store._put
+        def fail_case(conn, kind, *args):
+            if kind == "case":
+                raise RuntimeError("interrupted")
+            return original(conn, kind, *args)
+        with patch.object(self.store, "_put", side_effect=fail_case), self.assertLogs("translation_errors.collector", level="ERROR"):
+            self.assertEqual(self.execute(saved, runner)["status"], "failed")
+        self.assertEqual(self.store.all("case"), [])
+        self.assertNotIn(URL, self.store.seen_urls(saved["id"]))
+        self.assertEqual(self.execute(saved, runner)["counts"]["new_cases"], 1)
+
+    def test_old_partial_progress_can_resume_after_upgrade(self):
+        rows = [{**RAW, "source_text": f"Keep dry {i}"} for i in range(2)]
+        page = Page(URL, json.dumps({"translation_errors": rows}).encode(), "application/json")
+        saved, runner, _ = self.run_plan(Plan(search="none", page_urls=[URL], max_cases=1), lambda _: page)
+        self.execute(saved, runner)
+        progress = self.store.all("article_progress")[0]
+        self.store.put("article_progress", {k: progress[k] for k in ("id", "created", "plan_id", "article_id", "incomplete")})
+        resumed = self.execute(saved, runner)
+        self.assertEqual(resumed["counts"]["new_cases"], 1)
+        self.assertEqual(resumed["counts"]["duplicates"], 0)
+        self.assertIn(URL, self.store.seen_urls(saved["id"]))
+
+    def test_latest_partial_snapshot_overrides_older_success_until_completed(self):
+        rows = [{**RAW, "source_text": f"Keep dry {i}"} for i in range(3)]
+        current = rows[:1]
+        def get(url):
+            return Page(url, json.dumps({"translation_errors": current}).encode(), "application/json")
+        plan = Plan(search="none", page_urls=[URL], max_cases=1)
+        saved, runner, _ = self.run_plan(plan, get)
+        self.assertEqual(self.execute(saved, runner)["counts"]["new_cases"], 1)
+        current = rows[1:]
+        self.store.save_plan(plan.model_copy(update={"revisit": True}), saved["id"])
+        self.assertEqual(self.execute(saved, runner)["counts"]["new_cases"], 1)
+        self.store.save_plan(plan, saved["id"])
+        self.assertNotIn(URL, self.store.seen_urls(saved["id"]))
+        self.assertEqual(self.execute(saved, runner)["counts"]["new_cases"], 1)
+        self.assertEqual(self.execute(saved, runner)["counts"]["fetched"], 0)
+
+    def test_setup_failure_releases_plan_and_does_not_expose_private_details(self):
+        plan = self.store.save_plan(Plan(search="none", page_urls=[URL]))
+        runner = Runner(self.store, fetcher_factory=Mock(side_effect=RuntimeError("private context")))
+        with self.assertLogs("translation_errors.collector", level="ERROR"):
+            failed = self.execute(plan, runner)
+        self.assertEqual(failed["status"], "failed")
+        self.assertIsNotNone(failed["finished"])
+        self.assertEqual(failed["counts"]["errors"], 1)
+        self.assertNotIn("private context", json.dumps(failed))
+        self.assertEqual(self.store.enqueue(plan["id"])["status"], "queued")
+
+    def test_changed_model_settings_never_count_as_a_paid_call(self):
+        plan, runner, model = self.run_plan(Plan(search="none", page_urls=[URL], use_llm=True),
+                                           lambda _: Page(URL, TEXT.encode(), "text/plain"))
+        run = self.store.enqueue(plan["id"])
+        self.store.update_setting(lambda settings: {**settings, "key_env": "NEW_KEY_ENV"})
+        runner.execute(self.store.claim_run())
+        saved = self.store.get("run", run["id"])
+        self.assertEqual(saved["counts"]["llm_calls"], 0)
+        self.assertEqual(saved["counts"]["errors"], 1)
+        self.assertIn("模型设置", saved["errors"][0]["message"])
+        self.assertNotIn(URL, self.store.seen_urls(plan["id"]))
+        model.assert_not_called()
+
+    def test_cancel_during_last_empty_model_result_keeps_snapshot_retryable(self):
+        model = Mock()
+        plan, runner, _ = self.run_plan(Plan(search="none", page_urls=[URL], use_llm=True),
+                                       lambda _: Page(URL, TEXT.encode(), "text/plain"), model)
+        run = self.store.enqueue(plan["id"])
+        def finish(*_):
+            runner.request_cancel(run["id"])
+            return []
+        model.side_effect = finish
+        runner.execute(self.store.claim_run())
+        self.assertEqual(self.store.get("run", run["id"])["status"], "cancelled")
+        self.assertNotIn(URL, self.store.seen_urls(plan["id"]))
+        self.assertEqual(model.call_count, 1)
+
     def test_in_scope_variant_survives_an_earlier_out_of_scope_duplicate(self):
         human = {**RAW, "translation_origin": "human", "attribution_quote": "该译文由人工译者完成。"}
         ai = {**RAW, "translation_origin": "ai", "attribution_quote": "该译文由 AI 完成。"}

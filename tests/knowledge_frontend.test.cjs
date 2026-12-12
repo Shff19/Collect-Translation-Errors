@@ -88,6 +88,22 @@ test("review requires signature and explanation, and unsupported rules cannot ac
   assert.match(html,/<option value="active" disabled>/);
 });
 
+test("stale rule history is not presented as current evidence or an exportable checklist",() => {
+  const app = start();
+  const old = {id:"r",version:3,status:"draft",stale:true,support_total:0,support_reviewed:0,
+    observed_total:7,examples:[{source_text:"Archived example"}],models_reported:{OldModel:7},
+    sources:["https://archived.test/"],prevention_digest:["Old prevention"]};
+  const html = app.knowledge.render({rules:[old]},"rules");
+  assert.match(html,/依据失效/);
+  assert.doesNotMatch(html,/实测 7/);
+  for (const kind of ["prompt-pack-md","rule-spec","checklist"]) assert.ok(html.includes(`data-knowledge-rule-export="${kind}" disabled`));
+  assert.match(html,/data-knowledge-rule-export="jsonl">/);
+  const detail = app.knowledge.ruleDetail(old);
+  assert.match(detail,/依据失效/);
+  assert.match(detail,/<option value="active" disabled>/);
+  assert.doesNotMatch(detail,/OldModel|archived.test|Archived example|Old prevention/);
+});
+
 test("review version conflict retains the open form and does not advance",async () => {
   const app = start(() => Promise.reject(new Error("版本冲突")));
   await assert.rejects(app.knowledge.handleSubmit(form("knowledge-review",{status:"reviewed",reviewer:"甲",review_note:"核对原资料"},{id:"a/b",version:"4"}),app.ctx),/版本冲突/);

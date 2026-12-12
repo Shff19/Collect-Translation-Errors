@@ -15,8 +15,13 @@ def safe_csv_cell(value) -> str:
     return "'" + text if re.match(r"^[\s]*[=+@|-]", text) or text.startswith(("\t", "\r", "\n")) else text
 
 
+def _encoded_lines(rows):
+    for row in rows:
+        yield (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def json_lines(rows):
-    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+    return b"".join(_encoded_lines(rows))
 
 
 def research_jsonl(cases):
@@ -46,7 +51,8 @@ def csv_export(cases):
     return output.getvalue().encode("utf-8-sig")
 
 
-def build_training(cases, universe=None):
+def training_assignments(cases, universe=None):
+    """Resolve connected groups in one pass, including links outside the selection."""
     eligible = [case for case in cases if case.get("instance_kind") != "production" and case["status"] == "verified" and case.get("corrected_text", "").strip()
                 and normalized(case["corrected_text"]) != normalized(case["translated_text"])
                 and "unknown" not in (case["source_lang"], case["target_lang"])]
@@ -64,25 +70,39 @@ def build_training(cases, universe=None):
         left, right = find(a), find(b)
         if left != right:
             parent[max(left, right)] = min(left, right)
+    holdout_nodes = []
     for case in all_cases:
         if case.get("instance_kind") == "production":
             continue
         node = "case:" + case["id"]
-        find(node)
+        if case.get("holdout"):
+            holdout_nodes.append(node)
         union(node, "source:" + hashlib.sha256(normalized(case["source_text"]).encode()).hexdigest())
         for evidence in case["evidence"]:
             union(node, "url:" + evidence["url"])
             union(node, "article:" + evidence["article_id"])
-    heldout = {find("case:" + case["id"]) for case in all_cases if case.get("holdout")}
+    # A later record can merge components. Resolve roots only after the last union.
+    heldout = {find(node) for node in holdout_nodes}
     groups = sorted({find("case:" + case["id"]) for case in eligible} - heldout,
                     key=lambda value: hashlib.sha256(value.encode()).hexdigest())
     validation = set(groups[:max(1, len(groups) // 5)]) if len(groups) > 1 else set()
-    partitions = {"train": [], "validation": [], "test": []}
-    provenance = []
-    seen = set()
+    assignments = []
     for case in eligible:
         group = find("case:" + case["id"])
         split = "test" if group in heldout else "validation" if group in validation else "train"
+        assignments.append((case, group, split))
+    return assignments
+
+
+def build_training(cases, universe=None):
+    return training_zip(len(cases), training_assignments(cases, universe))
+
+
+def training_zip(selected_count, assignments):
+    partitions = {"train": [], "validation": [], "test": []}
+    provenance = []
+    seen = set()
+    for case, group, split in assignments:
         # Source language is part of the identity: the same text in two languages is two examples.
         key = (case["source_lang"].lower(), normalized(case["source_text"]), case["target_lang"].lower(), normalized(case["corrected_text"]))
         if key in seen:
@@ -96,15 +116,20 @@ def build_training(cases, universe=None):
         provenance.append({"split": split, "line": len(partitions[split]), "case_id": case["id"], "group": hashlib.sha256(group.encode()).hexdigest()[:16],
                            "source_urls": list(dict.fromkeys(e["url"] for e in case["evidence"]))})
     manifest = {"schema_version": 1, "created_at": now(), "purpose": "reviewed-translation-sft",
-                "selected_cases": len(cases), "eligible_cases": len(eligible), "excluded_cases": len(cases) - len(eligible),
-                "duplicate_targets_removed": len(eligible) - len(seen), "counts": {key: len(rows) for key, rows in partitions.items()},
+                "selected_cases": selected_count, "eligible_cases": len(assignments), "excluded_cases": selected_count - len(assignments),
+                "duplicate_targets_removed": len(assignments) - len(seen), "counts": {key: len(rows) for key, rows in partitions.items()},
                 "grouping": "Shared source URLs, page snapshots and identical source texts form connected groups. Holdout propagates through the whole library, including cases outside current filters.",
                 "note": "只使用人工复核的正确译文；错误译文保留在研究案例文件，不作为翻译训练的正确答案。公开可读不代表自动获得训练许可，请按来源实际授权使用。"}
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        def write_lines(name, rows):
+            with archive.open(name, "w") as stream:
+                for line in _encoded_lines(rows):
+                    stream.write(line)
+
         for split, rows in partitions.items():
-            archive.writestr(split + ".jsonl", json_lines(rows))
+            write_lines(split + ".jsonl", rows)
         archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode())
-        archive.writestr("provenance.jsonl", json_lines(provenance))
-        archive.writestr("reviewed-cases.jsonl", research_jsonl(eligible))
+        write_lines("provenance.jsonl", provenance)
+        write_lines("reviewed-cases.jsonl", ({"schema_version": 1, **case} for case, _, _ in assignments))
     return output.getvalue()

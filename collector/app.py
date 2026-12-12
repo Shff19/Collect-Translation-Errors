@@ -18,7 +18,7 @@ from pydantic import Field
 
 from . import VERSION
 from .analytics import build_analytics_matrix
-from .datasets import build_training, csv_export, research_jsonl, safe_csv_cell
+from .datasets import csv_export, research_jsonl, safe_csv_cell, training_assignments, training_zip
 from .exports_rules import build_eval_pairs_jsonl, build_prompt_pack, build_rule_spec_package
 from .extract import grounded_case, probe_model_settings
 from .guard import LocalGuard
@@ -264,24 +264,30 @@ def _collection_routes(app, store, runner, knowledge):
         params = query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT})
         # Sort is a list view option; exports keep the stable creation order.
         params["sort"] = request.query_params.get("sort", "")[:20]
-        return store.query_cases(params, page, page_size)
+        return store.query_cases(params, page, page_size, view=request.query_params.get("view", "full"))
 
     @app.get("/api/cases/{identifier}")
     def case_detail(identifier: str):
-        case = store.get("case", identifier)
         with store.connect() as conn:
+            conn.execute("BEGIN")
+            case = store.get("case", identifier, conn)
             history = [json.loads(row[0]) for row in conn.execute("SELECT body FROM records WHERE kind='revision' AND json_extract(body,'$.case_id')=? ORDER BY created DESC,rowid DESC LIMIT 30", [identifier])]
         return {"case": case, "history": history}
 
     @app.put("/api/cases/{identifier}")
     def edit_case(identifier: str, body: Review):
-        case = store.get("case", identifier)
-        # Human review cannot silently turn an unsupported pair into sourced facts.
-        # Rejecting a case asserts nothing new, so it needs no grounding.
+        # Validate against immutable snapshots before taking the write lock.
+        # review_case checks the version again inside the transaction.
         if body.status != "rejected":
-            _require_grounded_review(case, body, store)
-        saved = store.review_case(identifier, body)
-        knowledge.organize()
+            with store.connect() as conn:
+                conn.execute("BEGIN")
+                case = store.get("case", identifier, conn)
+                if case["version"] != body.version:
+                    raise Conflict("案例已有新修订或新证据，请刷新后再保存。")
+                _require_grounded_review(case, body, store, conn)
+        with store.connect(True) as conn:
+            saved = store.review_case(identifier, body, conn=conn)
+            knowledge.organize(conn=conn)
         return saved
 
     @app.get("/api/articles")
@@ -335,21 +341,21 @@ def _collection_routes(app, store, runner, knowledge):
 
     @app.post("/api/articles/{identifier}/cases")
     def add_manual_case(identifier: str, body: CaseData):
-        article = store.get("article", identifier)
-        case = grounded_case(body.model_dump(), article["text"], "manual")
-        saved, inserted = store.ingest_case(case, article, article["plan_id"])
-        # Update only the status note; a concurrent run may have changed other fields.
-        store.update_article(identifier, status="collected", note="已人工补录案例。")
-        knowledge.organize()
+        with store.connect(True) as conn:
+            article = store.get("article", identifier, conn)
+            case = grounded_case(body.model_dump(), article["text"], "manual")
+            saved, inserted = store.ingest_case(case, article, article["plan_id"], conn=conn)
+            store.update_article(identifier, status="collected", note="已人工补录案例。", conn=conn)
+            knowledge.organize(conn=conn)
         return {"case": saved, "inserted": inserted}
 
 
-def _require_grounded_review(case, body, store):
+def _require_grounded_review(case, body, store, conn):
     raw = body.model_dump(include=CaseData.model_fields.keys())
     valid = False
     pair_supported = False
     for evidence in case["evidence"]:
-        article = store.get("article", evidence["article_id"])
+        article = store.get("article", evidence["article_id"], conn)
         try:
             grounded = grounded_case(raw, article["text"], "manual")
         except ValueError:
@@ -539,13 +545,15 @@ def _export_routes(app, store, knowledge):
         with store.connect() as conn:
             conn.execute("BEGIN")
             selected = store.query_cases(filters, all_rows=True, conn=conn)["items"]
-            universe = store.all("case", conn) if kind == "training" and any(filters.values()) else selected
+            if kind == "training":
+                universe = store.training_links(conn) if any(filters.values()) else selected
+                assignments = training_assignments(selected, universe)
         if kind == "jsonl":
             data, name, media = research_jsonl(selected), "translation-errors.jsonl", "application/x-ndjson"
         elif kind == "csv":
             data, name, media = csv_export(selected), "translation-errors.csv", "text/csv"
         else:
-            data, name, media = build_training(selected, universe), "translation-errors-training.zip", "application/zip"
+            data, name, media = training_zip(len(selected), assignments), "translation-errors-training.zip", "application/zip"
         return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 

@@ -7,6 +7,9 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
+from collector.app import create_app
 from collector.datasets import build_training
 from collector.extract import grounded_case
 from collector.knowledge import Knowledge
@@ -133,6 +136,31 @@ class TrainingSplitTests(unittest.TestCase):
         self.assertEqual(rows["held"]["split"], "test")
         self.assertEqual(rows["linked"]["split"], "test")
         self.assertNotEqual(rows["other"]["split"], "test")
+
+    def test_filtered_zip_resolves_transitive_holdout_across_unselected_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(directory, testing=True)
+            cases = [
+                case_fixture("selected", "https://x.test/1", source_text="Shared text"),
+                case_fixture("clean", "https://x.test/2"),
+                case_fixture("bridge", "https://x.test/3", status="pending", source_text="Shared  text"),
+                case_fixture("held", "https://x.test/3", holdout=True, status="rejected"),
+                case_fixture("private", "https://x.test/2", holdout=True, instance_kind="production"),
+            ]
+            for case in cases:
+                app.state.store.put("case", case)
+            with TestClient(app) as client:
+                response = client.get("/api/export/training", params={"case_ids": "selected,clean"})
+            self.assertEqual(response.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                manifest = json.loads(archive.read("manifest.json"))
+                self.assertEqual(manifest["selected_cases"], 2)
+                self.assertEqual(manifest["counts"], {"test": 1, "validation": 0, "train": 1})
+                provenance = [json.loads(row) for row in archive.read("provenance.jsonl").splitlines()]
+                self.assertEqual({row["case_id"]: row["split"] for row in provenance}, {"selected": "test", "clean": "train"})
+                self.assertEqual(json.loads(archive.read("test.jsonl"))["messages"][-1]["content"], "right selected")
+                reviewed = [json.loads(row)["id"] for row in archive.read("reviewed-cases.jsonl").splitlines()]
+                self.assertEqual(reviewed, ["clean", "selected"])
 
     def test_same_text_in_different_source_languages_is_kept(self):
         first = case_fixture("ja", "https://x.test/5", source_lang="ja", source_text="same", corrected_text="right")
