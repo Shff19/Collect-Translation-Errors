@@ -5,12 +5,18 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .production import PRODUCTION_APPROVALS, normalize_production_pair
 from .schema import ModelSettings, Plan, normalized, now
+
+_CASE_LIST_FIELDS = (
+    "id", "status", "instance_kind", "source_lang", "target_lang", "region", "content_type",
+    "source_text", "translated_text", "corrected_text", "error_type", "translation_origin",
+    "tool_name", "model_name", "source_url", "source_title", "published_date", "analysis_basis",
+)
 
 
 class Conflict(ValueError):
@@ -32,6 +38,10 @@ def encode(obj):
 def fingerprint(case):
     values = [case["source_lang"].lower(), case["target_lang"].lower(), normalized(case["source_text"]), normalized(case["translated_text"])]
     return hashlib.sha256(encode(values).encode()).hexdigest()
+
+
+def _article_key(article):
+    return hashlib.sha256((article["url"] + "\n" + article.get("content_hash", "")).encode()).hexdigest()
 
 
 def public_run(run):
@@ -100,6 +110,10 @@ class Store:
             fingerprint=COALESCE(excluded.fingerprint,records.fingerprint)""",
             [body["id"], kind, key, encode(body), body["created"], body["updated"]])
         return body
+
+    def _writer(self, conn):
+        """Join a caller's transaction for compound writes, or own a standalone one."""
+        return self.connect(True) if conn is None else nullcontext(conn)
 
     def put(self, kind, body, key=None):
         with self.connect(True) as conn:
@@ -233,37 +247,77 @@ class Store:
                     self._put(conn, "run", record)
 
     def seen_urls(self, plan_id):
-        """URLs already read for a plan, loaded once per run instead of one query per candidate."""
+        """Use the plan's most recent extraction, not another plan's last article status."""
+        latest = {}
+
+        def remember(url, when, sequence, incomplete):
+            if url and (url not in latest or (when, sequence) > latest[url][:2]):
+                latest[url] = (when, sequence, incomplete)
+
         with self.connect() as conn:
-            rows = conn.execute("""SELECT json_extract(body,'$.url'), json_extract(body,'$.requested_url') FROM records WHERE kind='article'
-                AND EXISTS(SELECT 1 FROM json_each(json_extract(records.body,'$.plan_ids')) WHERE value=?)
-                AND json_extract(body,'$.status') NOT IN ('error','extract_error')
-                AND NOT EXISTS(SELECT 1 FROM records AS progress WHERE progress.kind='article_progress'
-                    AND progress.fingerprint=(? || ':' || records.id)
-                    AND json_extract(progress.body,'$.incomplete')=1)""", [plan_id, plan_id]).fetchall()
-        return {url for row in rows for url in row if url}
+            rows = conn.execute("""SELECT json_extract(a.body,'$.url'),
+                    json_extract(p.body,'$.aliases'),
+                    CASE WHEN json_extract(a.body,'$.plan_id')=? THEN json_extract(a.body,'$.requested_url') END,
+                    COALESCE(json_extract(p.body,'$.incomplete'), json_extract(a.body,'$.status')='extract_error'),
+                    COALESCE(json_extract(p.body,'$.attempted_at'),p.updated,a.updated), COALESCE(p.rowid,a.rowid)
+                FROM records AS a LEFT JOIN records AS p
+                    ON p.kind='article_progress' AND p.fingerprint=(? || ':' || a.id)
+                WHERE a.kind='article' AND (p.id IS NOT NULL OR (json_extract(a.body,'$.status')!='error'
+                    AND EXISTS(SELECT 1 FROM json_each(a.body,'$.plan_ids') WHERE value=?)))""",
+                [plan_id, plan_id, plan_id])
+            for url, aliases, legacy, incomplete, attempted, sequence in rows:
+                remember(url, attempted, sequence, incomplete)
+                # A redirect can change destinations. Revisiting its old target
+                # directly must not override the last attempt via that redirect.
+                if aliases:
+                    for alias, when in json.loads(aliases).items():
+                        remember(alias, when, sequence, incomplete)
+                else:
+                    remember(legacy, attempted, sequence, incomplete)
+        return {url for url, (_, _, incomplete) in latest.items() if not incomplete}
 
     def seen_url(self, url, plan_id):
         return url in self.seen_urls(plan_id)
 
-    def set_article_incomplete(self, article_id, plan_id, incomplete):
-        """Private per-plan progress in the existing generic record table."""
-        key = plan_id + ":" + article_id
+    def save_article_progress(self, body, incomplete):
+        """Commit a page and its plan-local progress; return exact pairs to skip on resume."""
         with self.connect(True) as conn:
+            article = self.save_article(body, conn=conn)
+            article_id, plan_id = article["id"], article["plan_id"]
+            key = plan_id + ":" + article_id
             found = conn.execute("SELECT body FROM records WHERE kind='article_progress' AND fingerprint=?", [key]).fetchone()
             prior = json.loads(found[0]) if found else {}
-            was_incomplete = prior.get("incomplete", False)
-            if not prior or was_incomplete != incomplete:
-                self._put(conn, "article_progress", {**prior, "article_id": article_id,
-                          "plan_id": plan_id, "incomplete": incomplete}, key)
-            return was_incomplete
+            accepted = []
+            if incomplete and prior.get("incomplete"):
+                accepted = prior.get("accepted")
+                if accepted is None:
+                    # Older partials predate exact per-attempt membership.
+                    accepted = [row[0] for row in conn.execute("""SELECT fingerprint FROM records WHERE kind='case'
+                        AND EXISTS(SELECT 1 FROM json_each(records.body,'$.plan_ids') WHERE value=?)
+                        AND EXISTS(SELECT 1 FROM json_each(records.body,'$.evidence') WHERE json_extract(value,'$.article_id')=?)""",
+                        [plan_id, article_id]) if row[0]]
+            attempted = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            aliases = prior.get("aliases", {})
+            requested = article.get("requested_url")
+            if requested and requested != article["url"]:
+                aliases[requested] = attempted
+            self._put(conn, "article_progress", {**prior, "article_id": article_id, "plan_id": plan_id,
+                      "aliases": aliases, "incomplete": incomplete, "accepted": accepted,
+                      "status": article["status"], "attempted_at": attempted}, key)
+            return article, set(accepted)
 
-    def article_case_fingerprints(self, article_id, plan_id):
-        with self.connect() as conn:
-            return {row[0] for row in conn.execute("""SELECT fingerprint FROM records WHERE kind='case'
-                AND EXISTS(SELECT 1 FROM json_each(records.body,'$.plan_ids') WHERE value=?)
-                AND EXISTS(SELECT 1 FROM json_each(records.body,'$.evidence') WHERE json_extract(value,'$.article_id')=?)""",
-                [plan_id, article_id]) if row[0]}
+    def remember_completed_redirect(self, article):
+        """Attach an alias only to a successful extraction of this exact snapshot by this plan."""
+        with self.connect(True) as conn:
+            row = conn.execute("""SELECT p.body FROM records a JOIN records p
+                ON p.kind='article_progress' AND p.fingerprint=(? || ':' || a.id)
+                WHERE a.kind='article' AND a.fingerprint=?""", [article["plan_id"], _article_key(article)]).fetchone()
+            progress = json.loads(row[0]) if row else {}
+            if progress.get("incomplete") or progress.get("status") not in ("lead", "collected"):
+                return False
+            progress["aliases"][article["requested_url"]] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            self._put(conn, "article_progress", progress)
+            return True
 
     def _record_run_result(self, conn, run_id, *, article_id=None, case_id=None):
         if not run_id:
@@ -298,9 +352,9 @@ class Store:
                 "OR (NOT EXISTS(SELECT 1 FROM records AS result WHERE result.kind='run_result' AND result.fingerprint=?) "
                 f"AND ({legacy_clause})))")
 
-    def save_article(self, body):
-        key = hashlib.sha256((body["url"] + "\n" + body.get("content_hash", "")).encode()).hexdigest()
-        with self.connect(True) as conn:
+    def save_article(self, body, *, conn=None):
+        key = _article_key(body)
+        with self._writer(conn) as conn:
             found = conn.execute("SELECT body FROM records WHERE kind='article' AND fingerprint=?", [key]).fetchone()
             prior = json.loads(found[0]) if found else {}
             self._preserve_legacy_run(conn, prior.get("run_id"))
@@ -309,20 +363,26 @@ class Store:
             self._record_run_result(conn, saved.get("run_id"), article_id=saved["id"])
             return saved
 
-    def update_article(self, identifier, **changes):
+    def update_article(self, identifier, *, conn=None, **changes):
         """Change only the named fields of a stored article, inside one transaction."""
-        with self.connect(True) as conn:
+        with self._writer(conn) as conn:
             record = self.get("article", identifier, conn)
             record.update(changes)
             return self._put(conn, "article", record)
 
-    def ingest_case(self, case, article, plan_id):
+    def ingest_case(self, case, article, plan_id, *, conn=None, track_progress=False):
         key = fingerprint(case)
         evidence = {"article_id": article["id"], "url": article["url"], "title": article["title"],
                     "published_date": article.get("published_date", ""), "date_basis": article.get("date_basis", "unknown"),
                     "collected_at": article["collected_at"], "content_hash": article["content_hash"],
                     "evidence_quote": case["evidence_quote"], "attribution_quote": case["attribution_quote"]}
-        with self.connect(True) as conn:
+        with self._writer(conn) as conn:
+            if track_progress:
+                # A merged case's plan_ids and evidence are independent sets.
+                # Track this exact intake atomically even when the case already exists.
+                stamp = now()
+                conn.execute("""UPDATE records SET body=json_set(body,'$.accepted[#]',?,'$.updated',?), updated=?
+                    WHERE kind='article_progress' AND fingerprint=?""", [key, stamp, stamp, plan_id + ":" + article["id"]])
             found = conn.execute("SELECT body FROM records WHERE kind='case' AND fingerprint=?", [key]).fetchone()
             if found:
                 body = json.loads(found[0])
@@ -436,9 +496,9 @@ class Store:
                 "anomalies": anomalies,
             }
 
-    def review_case(self, identifier, review):
+    def review_case(self, identifier, review, *, conn=None):
         body = review.model_dump()
-        with self.connect(True) as conn:
+        with self._writer(conn) as conn:
             prior = self.get("case", identifier, conn)
             if prior["version"] != body.pop("version"):
                 raise Conflict("案例已有新修订或新证据，请刷新后再保存。")
@@ -462,7 +522,7 @@ class Store:
                 connection.execute("BEGIN")
                 return self.record_page(where, values, order, page, page_size, all_rows=all_rows,
                                         projection=projection, fields=fields, conn=connection)
-        if fields:
+        if fields and projection == "body":
             projection = "json_extract(body," + ",".join("'$." + field + "'" for field in fields) + ")"
         sql = f"SELECT {projection} FROM records WHERE {where} ORDER BY {order}"
         args = list(values)
@@ -479,7 +539,7 @@ class Store:
             total = conn.execute("SELECT count(*) FROM records WHERE " + where, values).fetchone()[0]
         return {"items": items, "total": total, "page": page, "page_size": page_size}
 
-    def query_cases(self, filters=None, page=1, page_size=40, all_rows=False, *, conn=None):
+    def query_cases(self, filters=None, page=1, page_size=40, all_rows=False, *, conn=None, view="full"):
         filters = filters or {}
         clauses, values = ["kind='case'"], []
         for field in ("source_lang", "target_lang"):
@@ -537,7 +597,24 @@ class Store:
         order = {"published_desc": "json_extract(body,'$.published_date') DESC, created DESC, rowid DESC",
                  "published_asc": "(json_extract(body,'$.published_date')=''), json_extract(body,'$.published_date') ASC, created DESC, rowid DESC",
                  }.get(filters.get("sort") or "collected", "created DESC, rowid DESC")
-        return self.record_page(where, values, order, page, page_size, all_rows=all_rows, conn=conn)
+        projection, fields = "body", ()
+        if view == "ids":
+            projection = "json_object('id',id)"
+        elif view == "summary":
+            paths = ",".join("'$." + key + "'" for key in _CASE_LIST_FIELDS)
+            projection = f"json_insert(json_extract(body,{paths}),'$[#]',COALESCE(json_array_length(body,'$.evidence'),0))"
+            fields = (*_CASE_LIST_FIELDS, "evidence_count")
+        return self.record_page(where, values, order, page, page_size, all_rows=all_rows, conn=conn,
+                                projection=projection, fields=fields)
+
+    @staticmethod
+    def training_links(conn):
+        """Stream the full library's grouping inputs without keeping out-of-scope case bodies."""
+        rows = conn.execute("""SELECT json_extract(body,'$.id','$.source_text','$.holdout','$.evidence')
+            FROM records WHERE kind='case' AND IFNULL(json_extract(body,'$.instance_kind'),'')!='production'""")
+        for row in rows:
+            identifier, source, holdout, evidence = json.loads(row[0])
+            yield {"id": identifier, "source_text": source, "holdout": holdout, "evidence": evidence or []}
 
     def article_list(self, page=1, status="", plan_id="", run_id=""):
         clauses, values = ["kind='article'"], []

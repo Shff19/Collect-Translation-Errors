@@ -19,7 +19,7 @@ from .schema import case_in_scope, date_in_scope, now
 from .store import fingerprint
 
 logger = logging.getLogger("translation_errors.collector")
-MODEL_SETTING_KEYS = ("model", "base_url", "token_parameter", "json_mode", "max_output_tokens")
+MODEL_SETTING_KEYS = ("model", "base_url", "key_env", "token_parameter", "json_mode", "max_output_tokens")
 EVENT_LIMIT = 500
 ERROR_LIMIT = 50
 
@@ -35,7 +35,7 @@ class ObservedFetcher:
         self.cancelled = cancelled
         enabled = knowledge.settings()["enabled"]
         self.blocked = {s["host"]: s["next_attempt"] for s in knowledge.store.all("knowledge_source_health")
-                        if enabled and s.get("next_attempt") and s["next_attempt"] > now()}
+                        if s.get("next_attempt") and s["next_attempt"] > now()} if enabled else {}
 
     def get(self, url):
         host = urlsplit(url).hostname or ""
@@ -67,8 +67,7 @@ class RunContext:
         # show what broke without opening the whole log.
         self.errors = list(run.get("errors") or [])
         self.fetcher, self.cancelled = fetcher, cancelled
-        # Articles already read for this plan; a repeat visit is skipped unless revisiting.
-        self.seen = store.seen_urls(run["plan_id"]) if not self.plan["revisit"] else set()
+        self.seen = set()
         self.candidates = []
         self.processed_snapshots = set()
         self.discovery_succeeded = False
@@ -177,11 +176,20 @@ class Runner:
             self.stop.wait(2)
 
     def execute(self, run):
-        ctx = self._context(run)
+        def cancelled():
+            return self.stop.is_set() or run["id"] in self.cancel_requests
+
         store = self.store
+        ctx = RunContext(store, run, None, cancelled)
         try:
+            # Setup can fail after claim_run has persisted the running state.
+            ctx.checkpoint()
+            ctx.fetcher = ObservedFetcher(self.fetcher_factory(ctx.plan["request_delay"], cancelled), self.knowledge, cancelled)
+            if not ctx.plan["revisit"]:
+                ctx.seen = store.seen_urls(run["plan_id"])
             self._discover(ctx)
             self._collect(ctx)
+            ctx.checkpoint()
             final = "completed_with_errors" if ctx.counts["errors"] else "completed"
             counts = ctx.counts
             if counts["errors"] and not counts["fetched"] and not counts["skipped"] and (ctx.candidates or not ctx.discovery_succeeded):
@@ -200,12 +208,6 @@ class Runner:
             except Exception as exc:
                 # A failed index refresh must not hide the run's final status.
                 logger.error("knowledge refresh error: %s", type(exc).__name__)
-
-    def _context(self, run):
-        def cancelled():
-            return self.stop.is_set() or run["id"] in self.cancel_requests
-        fetcher = ObservedFetcher(self.fetcher_factory(run["plan_snapshot"]["request_delay"], cancelled), self.knowledge, cancelled)
-        return RunContext(self.store, run, fetcher, cancelled)
 
     # Discovery: feeds, the page list, and search providers with bounded fallback.
 
@@ -322,16 +324,18 @@ class Runner:
                 article.update(published_date=item["published_date"], date_basis="feed")
             counts["fetched"] += 1
             snapshot = (article["url"], article["content_hash"])
-            if snapshot in ctx.processed_snapshots:
+            repeated = snapshot in ctx.processed_snapshots
+            if url != article["url"] and (repeated or article["url"] in ctx.seen):
+                repeated = self.store.remember_completed_redirect(article) or repeated
+            if repeated:
                 counts["skipped"] += 1
-                ctx.log("同一正文快照本轮已处理，跳过重复提取；不重复占用案例或模型额度。", url)
+                ctx.log("本计划已处理同一正文快照，跳过重复提取；不重复占用案例或模型额度。", url)
                 return
             # Discovery/indexing time is not a publication date. Keep
             # undated sources subject to the plan's unknown-date policy.
             if not date_in_scope(article["published_date"], plan) or any(word.casefold() in article["text"].casefold() for word in plan["exclude_keywords"]):
                 article.update(status="out_of_scope", note="发布日期或排除关键词不符合计划。")
-                article = self.store.save_article(article)
-                self.store.set_article_incomplete(article["id"], ctx.run["plan_id"], False)
+                self.store.save_article_progress(article, incomplete=False)
                 counts["skipped"] += 1
                 return
             # Redirect aliases must not retry a failed paid extraction in the
@@ -339,20 +343,18 @@ class Runner:
             ctx.processed_snapshots.add(snapshot)
             # Persist an unfinished state before extraction. A cancelled run
             # must not make this URL look successfully processed next time.
-            article = self.store.save_article({**article, "status": "extract_error",
-                                               "note": "正文已保存，提取尚未完成；下轮可继续处理。"})
-            resume = self.store.set_article_incomplete(article["id"], ctx.run["plan_id"], True)
+            article, processed = self.store.save_article_progress(
+                {**article, "status": "extract_error", "note": "正文已保存，提取尚未完成；下轮可继续处理。"},
+                incomplete=True)
             article.update(status="lead", note="已读取正文；暂未提取到证据完整的双语错误案例。")
             if not plan["use_llm"]:
                 article["note"] += " 本轮为免模型采集，可人工补录；也可启用 API 辅助提取并勾选重新处理已访问网页。"
             if not plan["revisit"]:
                 ctx.seen.update({url, article["url"]})
-            self._store_cases(ctx, article, self._extract(ctx, article), resume=resume)
+            self._store_cases(ctx, article, self._extract(ctx, article), processed)
             if article["status"] in ("lead", "extract_error"):
                 counts["leads"] += 1
-            self.store.save_article(article)
-            if article["status"] not in ("error", "extract_error"):
-                self.store.set_article_incomplete(article["id"], ctx.run["plan_id"], False)
+            self.store.save_article_progress(article, incomplete=article["status"] in ("error", "extract_error"))
             ctx.log(article["note"], article["url"])
         except ValueError as exc:
             ctx.fetcher.failed(url, exc)
@@ -399,11 +401,12 @@ class Runner:
         if ctx.accepted >= ctx.plan["max_cases"]:
             return raw_cases
         ctx.checkpoint()
-        ctx.counts["llm_calls"] += 1
-        ctx.log("正在调用提取模型（单次请求不自动重试）。", article["url"])
         try:
             settings = self._model_settings(ctx.run)
+            ctx.counts["llm_calls"] += 1
+            ctx.log("正在调用提取模型（单次请求不自动重试）。", article["url"])
             candidates = self.model_extract(settings, article["text"], ctx.plan)
+            ctx.checkpoint()
             if not candidates:
                 article["note"] = "模型未找到同时含原文、实际错译和明确错误证据的案例，正文保留为线索；可查看正文是否缺少图片 / 视频中的句对，或改用证据完整的文字来源。"
             return [(raw, "llm", settings["model"]) for raw in candidates]
@@ -424,11 +427,10 @@ class Runner:
             raise ValueError("模型设置在本轮运行前已变化；本轮不再调用模型，请重新运行。")
         return {**snapshot, "secret": current.get("secret", "")}
 
-    def _store_cases(self, ctx, article, raw_cases, *, resume=False):
+    def _store_cases(self, ctx, article, raw_cases, processed):
         plan, counts = ctx.plan, ctx.counts
         saved_count = rejected_scope = invalid_count = resumed_count = 0
         invalid_fields = invalid_evidence = 0
-        processed = self.store.article_case_fingerprints(article["id"], ctx.run["plan_id"]) if resume else set()
         seen = set()
         limited = False
         for raw, method, model in raw_cases:
@@ -456,7 +458,7 @@ class Runner:
             if ctx.accepted >= plan["max_cases"]:
                 limited = True
                 break
-            _, inserted = self.store.ingest_case(case, article, ctx.run["plan_id"])
+            _, inserted = self.store.ingest_case(case, article, ctx.run["plan_id"], track_progress=True)
             counts["new_cases" if inserted else "duplicates"] += 1
             saved_count += 1
             ctx.accepted += 1

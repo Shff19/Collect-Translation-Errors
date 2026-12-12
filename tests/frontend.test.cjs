@@ -261,6 +261,43 @@ test("failed enqueue keeps the saved plan id so a retry does not duplicate the p
   assert.equal(app.nodes.get("#editor").open,false);
 });
 
+test("edits made during enqueue stay on the saved plan and retry updates it", async () => {
+  let finish;
+  const app = start(url => {
+    if (url === "/api/plans" || url === "/api/plans/saved") return response({id:"saved"});
+    if (url === "/api/plans/saved/run") return new Promise(resolve => { finish = resolve; });
+  },false);
+  await tick(); await app.click({action:"new-plan"});
+  const draft = form("plan-form",{name:"Original"});
+  app.input(draft);
+  const saving = app.submit(draft,"save-run"); await tick();
+  draft.fields.name = "New name"; app.input(draft);
+  finish(response({id:"run"})); await saving;
+  assert.equal(app.nodes.get("#editor").open,true);
+  assert.equal(app.cancel("editor"),true);
+  assert.match(app.nodes.get("#notice").textContent,/加入队列.*新修改已保留/);
+  await app.submit(draft);
+  const retry = app.requests.find(r => r.options.method === "PUT");
+  assert.equal(retry.url,"/api/plans/saved");
+  assert.equal(JSON.parse(retry.options.body).name,"New name");
+  assert.equal(app.nodes.get("#editor").open,false);
+  assert.equal(app.requests.filter(r => r.url.endsWith("/run")).length,1);
+});
+
+test("late plan save does not navigate away from a replacement editor",async () => {
+  let finish;
+  const app = start(url => url === "/api/plans" ? new Promise(resolve => { finish = resolve; }) : undefined,false);
+  await tick(); await app.click({action:"new-plan"});
+  const saving = app.submit(form("plan-form",{name:"Original"})); await tick();
+  await app.click({close:"editor"}); await app.click({action:"new-plan",mode:"ai"});
+  app.input(form("plan-form",{name:"Unsaved"}));
+  finish(response({id:"first"})); await saving;
+  assert.equal(app.nodes.get("#editor").open,true);
+  assert.equal(app.cancel("editor"),true);
+  assert.match(app.nodes.get("#editor-body").innerHTML,/AI 翻译 错误/);
+  assert.doesNotMatch(app.nodes.get("#content").innerHTML,/创建第一份采集计划/);
+});
+
 test("a completed lead-only run explains the missing evidence and links to its sources", async () => {
   const run = {id:"lead-run",plan_id:"plan",plan_name:"AI errors",status:"completed",counts:{fetched:1,leads:1},events:[]};
   const app = start(url => url.startsWith("/api/dashboard") ? response({...dashboard,runs:[run]}) : undefined);
@@ -313,6 +350,51 @@ test("an obsolete settings response cannot replace the latest settings", async (
   finish(response({model:"obsolete-model"}));
   await first;
   assert.equal(app.nodes.get("#content").innerHTML, html);
+});
+
+test("model edits invalidate old probes and survive saving and navigation until saved", async () => {
+  let probe, save;
+  const app = start((url,options) => {
+    if (url === "/api/settings/test") return new Promise(resolve => { probe = resolve; });
+    if (url === "/api/settings") return options.method === "PUT"
+      ? new Promise(resolve => { save = resolve; }) : response({model:"one"});
+  },false);
+  await tick(); await app.click({view:"settings"});
+  const draft = form("model-settings",{model:"two",api_key:"temporary",max_output_tokens:"1200"});
+  draft.elements = {api_key:{value:"temporary"}};
+  app.nodes.set("#model-settings",draft); app.input(draft);
+  const testing = app.click({action:"test-model"}); await tick();
+  const saving = app.submit(draft); await tick();
+  draft.fields.model = "three"; app.input(draft);
+  probe(response({message:"Old probe"})); await testing;
+  assert.equal(app.nodes.get("#model-test-result").hidden,true);
+  assert.doesNotMatch(app.nodes.get("#notice").textContent,/Old probe/);
+  save(response({model:"two",has_key:true})); await saving;
+  assert.equal(draft.elements.api_key.value,"");
+  assert.match(app.nodes.get("#notice").textContent,/新修改已保留/);
+  await app.click({view:"overview"}); await app.click({},"refresh");
+  assert.equal(app.nodes.get("#page-title").textContent,"提取模型");
+  assert.equal(app.requests.filter(r => r.url === "/api/settings" && r.options.method === "GET").length,1);
+  draft.fields.api_key = "";
+  const retry = app.submit(draft); await tick();
+  assert.equal(JSON.parse(app.requests.at(-1).options.body).model,"three");
+  save(response({model:"three",has_key:true})); await retry;
+  assert.match(app.nodes.get("#content").innerHTML,/value="three"/);
+  assert.doesNotMatch(app.nodes.get("#content").innerHTML,/temporary/);
+  await app.click({view:"overview"});
+  assert.equal(app.nodes.get("#page-title").textContent,"概览");
+});
+
+test("a model save that finishes after leaving settings cannot repaint the new page",async () => {
+  let finish;
+  const app = start((url,options) => url === "/api/settings" && options.method === "PUT"
+    ? new Promise(resolve => { finish = resolve; }) : undefined);
+  await tick(); await app.click({view:"settings"});
+  const saving = app.submit(form("model-settings",{model:"first"})); await tick();
+  await app.click({view:"plans"});
+  const content = app.nodes.get("#content").innerHTML;
+  finish(response({model:"first"})); await saving;
+  assert.equal(app.nodes.get("#content").innerHTML,content);
 });
 
 test("controls explain an unavailable bootstrap without opening a broken editor", async () => {
@@ -406,6 +488,22 @@ test("continuous review retains applied filters and queries again after removing
   assert.equal(app.nodes.get("#editor").open,false);
 });
 
+test("case summaries show evidence counts and review scans only ids before fetching detail",async () => {
+  const c = candidate("one",{status:"pending"});
+  const app = start(url => {
+    if (url.startsWith("/api/cases?")) {
+      const view = new URL(url,"http://localhost").searchParams.get("view");
+      if (view === "ids") return response(page([{id:"one"}],1,100));
+      if (view === "summary") return response(page([{...c,evidence:undefined,evidence_count:7}]));
+    }
+    if (url === "/api/cases/one") return response({case:c,history:[]});
+  });
+  await tick(); await app.click({action:"start-review"});
+  assert.match(app.nodes.get("#content").innerHTML,/7 份证据/);
+  assert.match(app.nodes.get("#editor-body").innerHTML,/data-id="one"/);
+  assert.equal(app.requests.at(-1).url,"/api/cases/one");
+});
+
 test("a failed review stays open and never advances or discards edits", async () => {
   const c = candidate("one");
   const app = start((url,options) => url === "/api/cases/one" ? options.method === "PUT" ? {ok:false,json:async () => ({detail:"案例已有新修订"})} : response({case:c,history:[]}) : undefined,false);
@@ -474,7 +572,10 @@ for (const manual of [false,true]) {
     assert.equal(app.cancel(dialog),true);
     assert.match(app.nodes.get("#notice").textContent,/保存期间.*修改.*保留/);
     assert.equal(app.requests.some(r => r.url.startsWith("/api/cases?")),false);
-    if (!manual) assert.equal(draft.dataset.version,"2");
+    if (!manual) {
+      assert.equal(draft.dataset.version,"2");
+      assert.match(app.nodes.get("#case-review-summary").innerHTML,/版本 2/);
+    }
     const retry = app.submit(draft); await tick();
     const sent = JSON.parse(app.requests.filter(r => r.url === endpoint("one") && r.options.method !== "GET").at(-1).options.body);
     assert.equal(sent.prevention,"New unsaved prevention");
@@ -1070,6 +1171,37 @@ test("production preview invalidates on edit and supports pair tagging, review a
   assert.ok(app.requests.some(r => r.url === "/api/production/checklist?only_approved=true&language_pair=en%3Ezh"));
 });
 
+test("production review preserves later edits, advances the version and ignores stale lists",async () => {
+  let save, list, reads = 0;
+  const original = {id:"p",version:1,approval:"pending",text:"脱敏正文"};
+  const app = startIntegrated((url,options) => {
+    if (url === "/api/production/p" && options.method === "PUT") return new Promise(resolve => { save = resolve; });
+    if (url === "/api/production") {
+      if (++reads === 2) return new Promise(resolve => { list = resolve; });
+      return response({items:[reads === 1 ? original : {...original,version:2,approval:"approved"}]});
+    }
+  },false);
+  await tick(); await app.click({action:"production-list"});
+  const old = app.click({action:"production-list"}); await tick();
+  await app.click({productionReview:"p"});
+  const draft = form("production-review-form",{approval:"approved",reviewer:"甲"},{id:"p",version:"1"});
+  app.input(draft);
+  const saving = app.submit(draft); await tick();
+  draft.fields.review_note = "新说明"; app.input(draft);
+  save(response({...original,version:2,approval:"approved"})); await saving;
+  list(response({items:[original]})); await old;
+  assert.match(app.el("#production-list-box").innerHTML,/已核对/);
+  assert.match(app.el("#production-review-summary").innerHTML,/已核对.*版本 2/);
+  assert.equal(draft.dataset.version,"2");
+  assert.equal(app.el("#editor").open,true);
+  assert.match(app.el("#notice").textContent,/新修改已保留/);
+  const retry = app.submit(draft); await tick();
+  const body = JSON.parse(app.requests.at(-1).options.body);
+  assert.equal(body.version,2); assert.equal(body.review_note,"新说明");
+  save(response({...original,version:3,approval:"approved"})); await retry;
+  assert.equal(app.el("#editor").open,false);
+});
+
 test("quick jump, plan clone, health self-check, model probe and selection fill work end-to-end", async () => {
   const existingPlan = {...structuredClone(boot.default_plan), id:"pl-1", name:"原计划", enabled:true, keywords:["mistranslation"]};
   const article = {id:"art-1", url:"https://example.com/post", title:"Post", text:"Keep dry 保持湿润", status:"lead", note:"", collected_at:"", published_date:""};
@@ -1121,7 +1253,8 @@ test("saving engineering specs keeps a sibling review draft and advances both fo
   await app.click({view:"knowledge"});
   await app.click({knowledgeRule:"r"});
   const spec = form("knowledge-rule-spec",{reviewer:"甲",review_note:"规格"},{id:"r",version:"1"});
-  const review = form("knowledge-rule-review",{reviewer:"乙",review_note:"核对",status:"active"},{id:"r",version:"1",reviewed:"1"});
+  const review = form("knowledge-rule-review",{reviewer:"乙",review_note:"核对",status:"active"},{id:"r",version:"1",reviewed:"1",savedStatus:"draft"});
+  review.elements = {status:{value:"active"}};
   for (const f of [spec,review]) {
     f.matches = selector => selector === "#editor form[data-version]" || (selector === "#editor form[data-edit-revision]" && !!f.dataset.editRevision);
     app.nodes.set("#" + f.id,f);
@@ -1136,12 +1269,35 @@ test("saving engineering specs keeps a sibling review draft and advances both fo
   assert.equal(app.nodes.get("#editor").open,true);
   assert.equal(spec.dataset.version,"2");
   assert.equal(review.dataset.version,"2");
+  assert.equal(review.elements.status.value,"active");
+  assert.match(app.nodes.get("#knowledge-review-summary").innerHTML,/规则草案.*版本 2/);
+  assert.match(app.nodes.get("#notice").textContent,/其他修改已保留/);
   assert.equal(app.cancel("editor"),true);
   await app.submit(review);
   assert.equal(JSON.parse(app.requests.find(r => r.url === "/api/knowledge/rules/r" && r.options.method === "PUT").options.body).version,2);
   assert.equal(app.nodes.get("#editor").open,false);
   app.input(review); // A change/blur event may arrive as the saved dialog closes.
   await app.click({knowledgeRule:"r"});
+  assert.equal(app.nodes.get("#editor").open,true);
+});
+
+test("editing only a review note cannot carry an old activation into a changed spec", async () => {
+  const app = start(url => {
+    if (url === "/api/knowledge/rules/r") return response({id:"r",version:3,status:"active",support_reviewed:1});
+    if (url === "/api/knowledge/rules/r/spec") return response({id:"r",version:4,status:"draft"});
+    return knowledgeResponse(url);
+  },false,true);
+  await tick(); await app.click({view:"knowledge"}); await app.click({knowledgeRule:"r"});
+  assert.match(app.nodes.get("#editor-body").innerHTML,/data-saved-status="active"/);
+  const review = form("knowledge-rule-review",{reviewer:"乙",review_note:"核对新规格"},{id:"r",version:"3",savedStatus:"active"});
+  review.elements = {status:{value:"active"}};
+  review.matches = selector => selector === "#editor form[data-version]" || selector === "#editor form[data-edit-revision]";
+  app.nodes.set("#knowledge-rule-review",review);
+  app.input(review);
+  await app.submit(form("knowledge-rule-spec",{reviewer:"甲",review_note:"新规格",prompt_guidance:"核对数值"},{id:"r",version:"3"}));
+  assert.equal(review.elements.status.value,"draft");
+  assert.equal(review.dataset.version,"4");
+  assert.equal(review.fields.review_note,"核对新规格");
   assert.equal(app.nodes.get("#editor").open,true);
 });
 

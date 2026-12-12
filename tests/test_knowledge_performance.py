@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 from collector.knowledge import (
-    ENTRY_TYPES, KNOWLEDGE_STATUSES, RULE_STATUSES, Knowledge, family,
+    ENTRY_TYPES, KNOWLEDGE_STATUSES, RULE_STATUSES, Knowledge, digest, family,
 )
 from collector.store import Store
 from collector.taxonomy import TAXONOMY, classify
@@ -146,6 +146,41 @@ class KnowledgePerformanceTests(unittest.TestCase):
         self.assertEqual(after["en>ja"], before["en>ja"])
         self.assertGreater(after["en>zh"]["version"], before["en>zh"]["version"])
 
+    def test_unrelated_review_skips_large_provenance_and_authored_rule_bodies(self):
+        self.item(id="unchanged", fingerprint_key="file1")
+        changed = self.item(id="changed", pair="en>fr", sources=[], fingerprint_key="file2")
+        self.knowledge.organize()
+        rule = next(r for r in self.store.all("knowledge_rule") if r["scope"]["pair"] == "en>zh")
+        rule["prompt_guidance"] = "UNCHANGED_PROMPT_" + "y" * 2500
+        saved = self.store.put("knowledge_rule", rule)
+        with patch("collector.knowledge.json.loads", wraps=json.loads) as loads:
+            self.knowledge.review("knowledge_item", changed["id"], 1, "reviewed", "甲", "核对", prevention="核对数值")
+        decoded = [c.args[0] for c in loads.call_args_list]
+        self.assertFalse(any("IGNORE_KNOWLEDGE_PAYLOAD_" in s or "UNCHANGED_PROMPT_" in s for s in decoded))
+        self.assertEqual(self.store.get("knowledge_rule", saved["id"]), saved)
+        updated = next(r for r in self.store.all("knowledge_rule") if r["scope"]["pair"] == "en>fr")
+        self.assertEqual(updated["prevention_digest"], ["核对数值"])
+        self.assertEqual(updated["support_reviewed"], 1)
+
+    def test_legacy_model_counts_are_corrected_once_without_revoking_unchanged_approval(self):
+        item = self.item(id="lesson", status="reviewed", entry_type="reconstructed", model_reported="Example")
+        self.knowledge.organize()
+        rule = self.store.all("knowledge_rule")[0]
+        active = self.knowledge.review("knowledge_rule", rule["id"], rule["version"], "active", "甲", "核对")
+        self.store.put("knowledge_rule", {**active, "models_reported": {"Example": 1}})
+        previous = self.store.all("knowledge_cycle")[0]
+        old_inputs = digest([[item["id"], item["version"], item["status"], item["taxonomy_code"]]])
+        self.store.put("knowledge_cycle", {**previous, "signature": digest([old_inputs, TAXONOMY])})
+        result = self.knowledge.organize()
+        self.assertEqual(result["changed_rules"], 1)
+        repaired = self.store.get("knowledge_rule", active["id"])
+        self.assertEqual(repaired["models_reported"], {})
+        self.assertEqual(repaired["status"], "active")
+        self.assertEqual(repaired["reviews"], active["reviews"])
+        self.assertEqual(repaired["support_signature"], active["support_signature"])
+        self.assertTrue(self.knowledge.organize()["unchanged"])
+        self.assertEqual(self.store.get("knowledge_rule", active["id"]), repaired)
+
     def test_stale_group_returns_with_current_support_and_keeps_review_history(self):
         item = self.item()
         self.knowledge.organize()
@@ -154,7 +189,7 @@ class KnowledgePerformanceTests(unittest.TestCase):
         self.store.put("knowledge_rule", rule)
         item.update(status="deprecated", version=2)
         self.store.put("knowledge_item", item)
-        self.knowledge.organize()
+        self.assertEqual(self.knowledge.organize()["changed_rules"], 1)
         stale = self.store.get("knowledge_rule", rule["id"])
         self.assertTrue(stale["stale"])
         item.update(status="pending", version=3)
@@ -176,6 +211,8 @@ class KnowledgePerformanceTests(unittest.TestCase):
         rule = self.store.all("knowledge_rule")[0]
         self.assertEqual(saved["taxonomy_code"], "accuracy.mistranslation")
         self.assertEqual(saved["version"], 2)
+        self.assertEqual(saved["sources"], item["sources"])
+        self.assertEqual(saved["classification_history"][0]["classification_basis"], "旧的未映射结果")
         self.assertEqual(rule["support_ids"], [item["id"]])
         self.assertEqual(rule["examples"][0]["id"], item["id"])
 

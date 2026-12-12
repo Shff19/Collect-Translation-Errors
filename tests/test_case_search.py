@@ -49,6 +49,22 @@ class CaseSearchTests(unittest.TestCase):
         for filters, expected in (({"status": "verified"}, 0), ({"plan_id": "plan-b"}, 1), ({"plan_id": "missing"}, 0)):
             self.assertEqual(self.client.get("/api/cases", params={"q": "后续独有证据", **filters}).json()["total"], expected)
 
+    def test_summary_and_review_queue_filter_on_full_evidence_but_return_only_list_data(self):
+        params = {"q": "后续独有证据", "status": "pending", "plan_id": "plan-b"}
+        summary = self.client.get("/api/cases", params={**params, "view": "summary"}).json()
+        self.assertEqual(summary["total"], 1)
+        item = summary["items"][0]
+        self.assertEqual(item["evidence_count"], 2)
+        for key in ("source_text", "translated_text", "corrected_text", "analysis_basis", "source_title"):
+            self.assertEqual(item[key], self.case[key])
+        self.assertNotIn("evidence", item)
+        self.assertNotIn("error_analysis", item)
+        queue = self.client.get("/api/cases", params={**params, "view": "ids"}).json()
+        self.assertEqual(queue["items"], [{"id": self.case["id"]}])
+        self.assertEqual(self.client.get("/api/cases", params=params).json()["items"], [self.case])
+        export = self.client.get("/api/export/jsonl", params={**params, "view": "ids"}).json()
+        self.assertEqual(export["evidence"], self.case["evidence"])
+
     def test_research_export_matches_list_search_across_pages(self):
         params = {"q": "后续独有证据", "status": "pending"}
         listed = self.client.get("/api/cases", params={**params, "page": 2, "page_size": 1}).json()

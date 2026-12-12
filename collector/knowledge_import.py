@@ -363,13 +363,13 @@ def parse_jsonl(content: bytes, filename: str) -> dict:
             obj = json.loads(line)
             if not isinstance(obj, dict):
                 raise ValueError("每行必须是 JSON 对象。")
-            if obj.get("instance_kind") == "production":
+            if _jsonl_str(obj, "instance_kind").casefold() == "production":
                 raise ValueError("生产实例须通过脱敏预览录入，不能作为评测记录导入。")
             source_text = _jsonl_str(obj, "source_text", "source", "src", "原文")
-            translated_text = _jsonl_str(obj, "translated_text", "hypothesis", "translation", "output", "mt", "错误译文")
+            translated_text = _jsonl_str(obj, "translated_text", "bad_translation", "hypothesis", "translation", "output", "mt", "错误译文")
             if not source_text or not translated_text:
-                raise ValueError("缺少必填原文（source_text / source）或错误译文（translated_text / hypothesis）。")
-            corrected_text = _jsonl_str(obj, "corrected_text", "reference", "ref", "corrected", "target", "正确译文")
+                raise ValueError("缺少必填原文（source_text / source）或错误译文（translated_text / hypothesis / bad_translation）。")
+            corrected_text = _jsonl_str(obj, "corrected_text", "good_translation", "reference", "ref", "corrected", "target", "正确译文")
             raw_pair = _jsonl_str(obj, "pair", "language_pair", "语种对", "语对")
             raw_src_lang = _jsonl_str(obj, "source_lang", "src_lang", "源语言")
             raw_tgt_lang = _jsonl_str(obj, "target_lang", "tgt_lang", "目标语言")

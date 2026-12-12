@@ -7,6 +7,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
+from .analytics import declared_model
 from .rules_engine import DetectorEvaluation, dry_run_detector, validate_detector
 from .schema import Plan, normalized, now
 from .store import Conflict, Missing, encode
@@ -35,8 +36,13 @@ _ITEM_LIST_FIELDS = (
     "source_title", "translated_text", "taxonomy_code", "explanation", "unmapped", "require_second_review", "conflicting_sources",
 )
 _RULE_LIST_FIELDS = (
-    "id", "status", "scope", "taxonomy_code", "label", "check", "limitations", "prompt_guidance",
+    "id", "status", "stale", "scope", "taxonomy_code", "label", "check", "limitations", "prompt_guidance",
     "mitigation_layers", "detector", "support_total", "support_reviewed", "reported_total", "observed_total", "reconstructed_total",
+)
+_ORGANIZE_FIELDS = (
+    "id", "status", "version", "entry_type", "pair", "domain", "model_reported",
+    "source_case_id", "source_case_version", "source_content_hash", "classification_manual",
+    "error_l1", "error_l2", "error_type", "taxonomy_code", "dimension", "label", "classification_basis", "unmapped",
 )
 # SQLite's built-in lower() folds ASCII only. Imported nonstandard pair labels
 # are preserved verbatim, so batch routing must use that same comparison.
@@ -130,12 +136,12 @@ class Knowledge:
             r"医疗|医药|健康|法律|合同|金融|财会|安全|专利|\b(?:medical|healthcare|legal|financial|finance|safety|patents?|contracts?)\b",
             domain, re.I))
 
-    def _append_source(self, conn, body, key, source):
+    def _append_sources(self, conn, body, key, additions):
         """Keep the reviewed primary, while applying the same risk gates to every intake path."""
         sources = body.setdefault("sources", [])
-        sources.append(source)
-        body["version"] += 1
-        body["require_second_review"] = bool(body.get("require_second_review") or self.high_risk(source))
+        sources.extend(additions)
+        body["version"] += len(additions)
+        body["require_second_review"] = bool(body.get("require_second_review") or any(self.high_risk(s) for s in additions))
         if (body["require_second_review"] and body.get("status") == "reviewed"
                 and len(_reviewers_this_round(body.get("reviews") or [])) < 2):
             body["status"] = "pending"
@@ -230,12 +236,48 @@ class Knowledge:
                 body = json.loads(row[0])
                 if self._has_observation(body, source_entry):
                     return {"item": body, "inserted": False}
-                saved = self._append_source(conn, body, key, {**source_entry, "recorded_at": now()})
+                saved = self._append_sources(conn, body, key, [{**source_entry, "recorded_at": now()}])
             else:
                 body = {**item, "sources": [{**source_entry, "recorded_at": now()}], "conflicting_sources": False}
                 saved = self.store._put(conn, "knowledge_item", body, key)
             self._organize(conn)
             return {"item": self.store.get("knowledge_item", saved["id"], conn), "inserted": row is None}
+
+    @staticmethod
+    def _import_source(item, identifier):
+        internal = {"id", "created", "updated", "status", "version", "reviews", "sources"}
+        source = {k: v for k, v in item.items() if k not in internal}
+        source.update(item.get("provenance", {}), import_id=identifier)
+        for field in ("source_text", "translated_text", "corrected_text", "explanation", "error_l1", "error_l2", "domain"):
+            source.setdefault(field, "")
+        return source
+
+    def _merge_import(self, conn, identifier, items):
+        # Retain the file's first occurrence as primary and keep its variant order.
+        # Rewriting a growing JSON body once per evaluation row costs O(n²).
+        groups = defaultdict(list)
+        for item in items:
+            groups[self.import_key(item)].append(item)
+        inserted = 0
+        for key, group in groups.items():
+            row = conn.execute("SELECT body FROM records WHERE kind='knowledge_item' AND fingerprint=?", [key]).fetchone()
+            if row:
+                body = json.loads(row[0])
+            else:
+                body = {**group[0], "sources": [], "version": 0, "import_id": identifier, "evidence_verified": False,
+                        "reviewer": "", "review_note": ""}
+                inserted += 1
+            seen = {(s.get("file_sha256"), s.get("sheet"), s.get("row")) for s in body.get("sources", [])}
+            additions = []
+            for item in group:
+                provenance = item.get("provenance", {})
+                identity = (provenance.get("file_sha256"), provenance.get("sheet"), provenance.get("row"))
+                if identity not in seen:
+                    seen.add(identity)
+                    additions.append(self._import_source(item, identifier))
+            if additions:
+                self._append_sources(conn, body, key, additions)
+        return inserted, len(items) - inserted
 
     def commit(self, identifier):
         with self.store.connect(True) as conn:
@@ -246,26 +288,7 @@ class Knowledge:
                 raise ValueError("导入预览已过期，请重新选择文件。")
             if not preview["items"]:
                 raise ValueError("没有通过校验的条目，未写入知识库。")
-            inserted = merged = 0
-            for item in preview["items"]:
-                key = self.import_key(item)
-                source = {**{k: v for k, v in item.items() if k not in ("id", "created", "updated", "status", "version", "reviews", "sources")}, **item.get("provenance", {}),
-                    "import_id": identifier, "source_text": item.get("source_text", ""), "translated_text": item.get("translated_text", ""),
-                    "corrected_text": item.get("corrected_text", ""), "explanation": item.get("explanation", ""),
-                    "error_l1": item.get("error_l1", ""), "error_l2": item.get("error_l2", ""), "domain": item.get("domain", "")}
-                row = conn.execute("SELECT body FROM records WHERE kind='knowledge_item' AND fingerprint=?", [key]).fetchone()
-                if row:
-                    body = json.loads(row[0])
-                    sources = body.setdefault("sources", [])
-                    identity = (source.get("file_sha256"), source.get("sheet"), source.get("row"))
-                    if not any((s.get("file_sha256"), s.get("sheet"), s.get("row")) == identity for s in sources):
-                        self._append_source(conn, body, key, source)
-                    merged += 1
-                else:
-                    body = {**item, "sources": [source], "import_id": identifier, "evidence_verified": False,
-                            "reviewer": "", "review_note": "", "conflicting_sources": False}
-                    self.store._put(conn, "knowledge_item", body, key)
-                    inserted += 1
+            inserted, merged = self._merge_import(conn, identifier, preview["items"])
             result = {"import_id": identifier, "file": preview["file"], "inserted": inserted, "merged": merged, "invalid": preview["summary"]["invalid"]}
             preview.update(committed=True, result=result, items=[])
             self.store._put(conn, "knowledge_preview", preview)
@@ -335,7 +358,7 @@ class Knowledge:
         """Export knowledge rules as an inert human QA checklist (never auto-judging)."""
         entries = []
         for index, rule in enumerate(rules or [], start=1):
-            if rule.get("status") == "retired":
+            if rule.get("status") == "retired" or rule.get("stale"):
                 continue
             scope = rule.get("scope") or {}
             prefix = " · ".join(part for part in (scope.get("pair"), scope.get("domain"), rule.get("label") or rule.get("taxonomy_code")) if part)
@@ -532,22 +555,22 @@ class Knowledge:
                 found[row[0]] = json.loads(row[1])
         return [found[identifier] for identifier in identifiers if identifier in found]
 
-    def _ordered_knowledge_items(self, conn, prior):
-        """Reuse bodies decoded for the fingerprint map; keep created/rowid order."""
-        rows = conn.execute(
-            "SELECT fingerprint, rowid FROM records WHERE kind='knowledge_item' ORDER BY created DESC, rowid DESC").fetchall()
-        missing = [rowid for fingerprint, rowid in rows if fingerprint is None or fingerprint not in prior]
-        bodies = {}
-        for start in range(0, len(missing), 400):
-            chunk = missing[start:start + 400]
-            marks = ",".join("?" * len(chunk))
-            bodies.update({row[0]: json.loads(row[1]) for row in conn.execute(
-                f"SELECT rowid, body FROM records WHERE rowid IN ({marks})", chunk)})
-        return [prior[fingerprint] if fingerprint is not None and fingerprint in prior else bodies[rowid]
-                for fingerprint, rowid in rows]
+    @staticmethod
+    def _organize_index(conn):
+        """Keep only sync, grouping and classification fields, including for unkeyed items."""
+        paths = ",".join("'$." + field + "'" for field in _ORGANIZE_FIELDS)
+        rows = conn.execute(f"""SELECT COALESCE(fingerprint,rowid), json_extract(body,{paths})
+            FROM records WHERE kind='knowledge_item'""")
+        return {key: dict(zip(_ORGANIZE_FIELDS, json.loads(data))) for key, data in rows}
+
+    @staticmethod
+    def _ordered_knowledge_items(conn, prior):
+        # Sync can add records within the same second. Include them in SQLite's
+        # creation/rowid order so the examples and tie-breaking remain stable.
+        return [prior[row[0]] for row in conn.execute("""SELECT COALESCE(fingerprint,rowid)
+            FROM records WHERE kind='knowledge_item' ORDER BY created DESC,rowid DESC""")]
 
     def _sync_cases(self, conn, prior):
-        # `prior` maps fingerprint -> knowledge item body, loaded once per cycle.
         # A matching case version cannot change the synced knowledge item.
         rows = conn.execute("""SELECT id, json_extract(body,'$.version') FROM records
             WHERE kind='case' ORDER BY created DESC, rowid DESC""").fetchall()
@@ -555,9 +578,7 @@ class Knowledge:
                   if version is None or prior.get("case:" + case_id, {}).get("source_case_version") != version]
         for case in self._records_by_ids(conn, "case", needed):
             key = "case:" + case["id"]
-            old = prior.get(key, {})
-            if old.get("source_case_version") == case["version"]:
-                continue
+            old = self.store.get("knowledge_item", prior[key]["id"], conn) if key in prior else {}
             classification = classify_case(case["error_type"])
             basis = case.get("analysis_basis", "suggestion")
             # The instance is a source-grounded pair; its analysis and prevention
@@ -615,11 +636,14 @@ class Knowledge:
             old = prior.get(key, {})
             if article["status"] == "collected":
                 if old and old["status"] != "deprecated":
+                    old = self.store.get("knowledge_item", old["id"], conn)
                     old.update(status="deprecated", version=old["version"] + 1, review_note="来源已提取证据案例；保留原研究线索。")
                     prior[key] = self.store._put(conn, "knowledge_item", old, key)
                 continue
             if old.get("source_content_hash") == article.get("content_hash"):
                 continue
+            if old:
+                old = self.store.get("knowledge_item", old["id"], conn)
             body = {**old, "entry_type": "source_note", "status": "pending", "version": old.get("version", 0) + 1,
                 "pair": "unknown>unknown", "source_lang": "unknown", "target_lang": "unknown", "domain": "待判断",
                 "source_text": "", "translated_text": "", "corrected_text": "", "prevention": "", "explanation": article["text"][:1500],
@@ -631,21 +655,32 @@ class Knowledge:
                     "entry_type": "source_note", "citation_kind": "缓存正文线索", "record_date": article.get("published_date", "")}]}
             prior[key] = self.store._put(conn, "knowledge_item", body, key)
 
-    def _refresh_classifications(self, conn, items=None):
+    def _refresh_classifications(self, conn, items):
         keys = ("taxonomy_code", "dimension", "label", "classification_basis", "unmapped")
-        for item in self.store.all("knowledge_item", conn) if items is None else items:
+        proposals = {}
+        for item in items:
             if item.get("classification_manual") or item["entry_type"] == "source_note" or not (item.get("error_l1") or item.get("error_l2")):
                 continue
-            proposed = classify_case(item["error_type"] if "error_type" in item else item["error_l1"]) if item.get("source_case_id") else classify(item.get("error_l1", ""), item.get("error_l2", ""))
+            from_case = bool(item.get("source_case_id"))
+            l1 = (item.get("error_type") if from_case else "") or item.get("error_l1") or ""
+            l2 = item.get("error_l2") or ""
+            key = (from_case, l1, l2)
+            if key not in proposals:
+                proposals[key] = classify_case(l1) if from_case else classify(l1, l2)
+            proposed = proposals[key]
             if all(item.get(key) == proposed.get(key) for key in keys):
                 continue
-            history = item.setdefault("classification_history", [])
-            history.append({"time": now(), "version": item["version"], **{key: item.get(key) for key in keys}})
+            body = self.store.get("knowledge_item", item["id"], conn)
+            history = body.setdefault("classification_history", [])
+            history.append({"time": now(), "version": body["version"], **{key: body.get(key) for key in keys}})
             del history[:-50]
-            item.update(proposed, version=item["version"] + 1)
-            item.update(self.store._put(conn, "knowledge_item", item))
+            body.update(proposed, version=body["version"] + 1)
+            self.store._put(conn, "knowledge_item", body)
+            item.update(proposed, version=body["version"])
 
-    def organize(self, automatic=False):
+    def organize(self, automatic=False, *, conn=None):
+        if conn is not None:
+            return self._organize(conn, automatic)
         if automatic:
             config = self.settings()
             if not config["enabled"] or not config.get("next_run") or config["next_run"] > now():
@@ -660,60 +695,73 @@ class Knowledge:
                 return None
             config["next_run"] = (datetime.now(timezone.utc) + timedelta(minutes=config["interval_minutes"])).isoformat(timespec="seconds")
             self._settings(conn, config)
-        prior = {row[0]: json.loads(row[1]) for row in conn.execute(
-            "SELECT fingerprint, body FROM records WHERE kind='knowledge_item' AND fingerprint IS NOT NULL")}
+        prior = self._organize_index(conn)
         self._sync_cases(conn, prior)
         self._sync_leads(conn, prior)
         items = self._ordered_knowledge_items(conn, prior)
         self._refresh_classifications(conn, items)
         signature = digest([[i["id"], i["version"], i["status"], i.get("taxonomy_code")] for i in sorted(items, key=lambda i: i["id"])])
-        signature = digest([signature, TAXONOMY])
+        # Recheck old model summaries once without changing the evidence
+        # signature (and therefore the approval) of otherwise identical rules.
+        signature = digest([signature, TAXONOMY, "declared-models-v1"])
         previous = conn.execute("SELECT body FROM records WHERE kind='knowledge_cycle' ORDER BY created DESC,rowid DESC LIMIT 1").fetchone()
         previous = json.loads(previous[0]) if previous else {}
         if previous.get("signature") == signature:
             return {**previous, "unchanged": True}
         summary = self._build_rules(conn, items)
         return self.store._put(conn, "knowledge_cycle", {"signature": signature, "automatic": automatic, "total": len(items), **summary,
-            "unmapped": sum(i.get("unmapped", False) for i in items), "status": "completed", "llm_calls": 0})
+            "unmapped": sum(bool(i.get("unmapped")) for i in items), "status": "completed", "llm_calls": 0})
 
     def _build_rules(self, conn, items):
         """Regenerate draft QA checklists for each (pair, domain, taxonomy) group; mark vanished groups stale."""
         groups = defaultdict(list)
         for item in items:
             if item["status"] != "deprecated" and item["entry_type"] not in ("source_note", "statistical") and not item.get("unmapped") and item.get("taxonomy_code"):
-                groups[(item["pair"], item.get("domain", ""), item["taxonomy_code"])].append(item)
+                groups[(item["pair"], item.get("domain") or "", item["taxonomy_code"])].append(item)
         definitions = {t["code"]: t for t in TAXONOMY}
-        existing = {r["group_key"]: r for r in self.store.all("knowledge_rule", conn)}
+        fields = ("id", "group_key", "status", "stale", "support_signature", "models_reported")
+        overview = self.store.record_page("kind='knowledge_rule'", [], "rowid", 1, 50,
+                                          all_rows=True, fields=fields, conn=conn)
+        existing = {r["group_key"]: r for r in overview["items"]}
         draft_count = changed = 0
-        for (pair, domain, code), support in sorted(groups.items()):
-            draft_count, changed = self._write_rule(conn, existing, definitions, pair, domain, code, support, draft_count, changed)
-        active_groups = {digest(list(g)) for g in groups}
-        for key, prior in existing.items():
-            if key not in active_groups and not prior.get("stale"):
-                prior.update(stale=True, status="draft" if prior["status"] == "active" else prior["status"], support_total=0, support_reviewed=0, support_ids=[], version=prior["version"] + 1)
-                self.store._put(conn, "knowledge_rule", prior)
+        for scope, support in sorted(groups.items()):
+            key = digest(scope)
+            prior = existing.pop(key, {})
+            definition = definitions[scope[2]]
+            signature = digest([definition, sorted([i["id"], i["version"], i["status"]] for i in support)])
+            models = Counter(model for i in support if (model := declared_model(i["entry_type"], i.get("model_reported"))))
+            reported = dict(models.most_common(10))
+            if prior.get("support_signature") != signature or prior.get("stale"):
+                # Only changed groups need examples, citations, preventive advice
+                # and the full authored rule (including its approval history).
+                body = self.store.get("knowledge_rule", prior["id"], conn) if prior else {}
+                support = self._records_by_ids(conn, "knowledge_item", [i["id"] for i in support])
+                prior = self._write_rule(conn, key, body, definition, scope, support, signature, reported)
+                changed += 1
+            elif (prior.get("models_reported") or {}) != reported:
+                body = self.store.get("knowledge_rule", prior["id"], conn)
+                body.update(models_reported=reported, version=body["version"] + 1)
+                self.store._put(conn, "knowledge_rule", body)
+                changed += 1
+            draft_count += prior["status"] == "draft"
+        for prior in existing.values():
+            if not prior.get("stale"):
+                body = self.store.get("knowledge_rule", prior["id"], conn)
+                body.update(stale=True, status="draft" if body["status"] == "active" else body["status"],
+                            support_total=0, support_reviewed=0, support_ids=[], version=body["version"] + 1)
+                self.store._put(conn, "knowledge_rule", body)
+                changed += 1
         return {"rules": len(groups), "draft_rules": draft_count, "changed_rules": changed}
 
-    def _write_rule(self, conn, existing, definitions, pair, domain, code, support, draft_count, changed):
-        """Write one group's draft rule if its evidence changed; return the running (draft_count, changed) totals."""
-        definition = definitions[code]
-        group_key = digest([pair, domain, code])
-        prior = existing.get(group_key, {})
-        support_signature = digest([definition, [[i["id"], i["version"], i["status"]] for i in sorted(support, key=lambda i: i["id"])]])
-        changed_support = prior.get("support_signature") != support_signature
-        if prior and not changed_support and not prior.get("stale"):
-            return draft_count + (prior["status"] == "draft"), changed
+    def _write_rule(self, conn, group_key, prior, definition, scope, support, support_signature, models_reported):
+        pair, domain, code = scope
         # Any changed evidence sends enabled rules back to draft. This
         # prevents an old approval being carried into new generalizations.
-        status = "draft" if prior.get("status") == "active" and changed_support else prior.get("status", "draft")
+        status = "draft" if prior.get("status") == "active" else prior.get("status", "draft")
         prioritized = sorted(support, key=lambda i: (i["status"] != "reviewed", i.get("entry_type") != "reported"))
         preventions = list(dict.fromkeys(
             normalized(i.get("prevention", "")) for i in prioritized if normalized(i.get("prevention", ""))
         ))[:5]
-        models_counter = Counter(
-            normalized(i.get("model_reported", "")) for i in support if normalized(i.get("model_reported", ""))
-        )
-        models_reported = dict(models_counter.most_common(10))
         contrastive = [
             {k: i.get(k, "") for k in ("id", "source_text", "translated_text", "corrected_text", "explanation", "model_reported", "entry_type", "status")}
             for i in prioritized
@@ -736,10 +784,9 @@ class Knowledge:
             "mitigation_layers": prior.get("mitigation_layers") or recommended_layers(code),
             "prompt_guidance": prior.get("prompt_guidance", ""),
             "detector": prior.get("detector", None),
-            "status": status, "stale": False, "version": prior.get("version", 0) + int(changed_support or not prior), "reviews": prior.get("reviews", []),
+            "status": status, "stale": False, "version": prior.get("version", 0) + 1, "reviews": prior.get("reviews", []),
             "basis": "本地分类配置生成的人工 QA 核查清单；支持数不是错误频率。"}
-        self.store._put(conn, "knowledge_rule", rule, group_key)
-        return draft_count + (status == "draft"), changed + changed_support
+        return self.store._put(conn, "knowledge_rule", rule, group_key)
 
     def dashboard(self, compact=False):
         with self.store.connect() as conn:

@@ -16,6 +16,12 @@ _UNDECLARED_MODELS = {"", "未知", "未披露", "来源未披露", "未实测",
                       "unknown", "n/a", "not disclosed"}
 
 
+def declared_model(entry_type, value):
+    """Only a reported or observed instance can contribute a named model."""
+    name = normalized(value or "")
+    return name if entry_type in ("observed", "reported") and name.casefold() not in _UNDECLARED_MODELS else ""
+
+
 def _project(conn, kind, fields):
     paths = ",".join("'$." + field + "'" for field in fields)
     for row in conn.execute(f"SELECT json_extract(body,{paths}) FROM records WHERE kind=?", [kind]):
@@ -119,8 +125,8 @@ def _matrix(conn, filters):
         if is_rev:
             dim_reviewed[dim_s] += 1
 
-        model_s = normalized(model_rep or "")
-        if etype in ("observed", "reported") and model_s.casefold() not in _UNDECLARED_MODELS:
+        model_s = declared_model(etype, model_rep)
+        if model_s:
             model_total[model_s] += 1
             if is_rev:
                 model_reviewed[model_s] += 1
